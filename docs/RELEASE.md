@@ -168,7 +168,7 @@ It refuses (exit 1, `user activation refused: <reason>`) unless the operator is 
     Pre-creating `NOLOGIN` roles satisfies object ownership, RLS policies, and grants. A successful restore recreates database objects and data, but does not prove the application is operational. To return application services to operation:
     1. Reconcile role credentials: `$C run --rm roles` (§5.2 step 4). This grants `LOGIN` and configures passwords cluster-wide from `release.env`.
     2. Start the application: `$C up -d --wait api web`.
-    3. Verify operational readiness: confirm `$C logs api` shows `Database principals verified RLS-bound: acc_app, acc_auth, acc_dispatch` and `message dispatch started`, and verify `/health/ready` (§9 step 1).
+    3. Verify operational readiness: confirm `$C logs api` shows `Database principals verified RLS-bound: acc_app, acc_auth, acc_dispatch`, `message dispatch is disabled on this instance (DISPATCH_WORKER_ENABLED)`, `campaign dispatch is disabled on this instance (CAMPAIGN_DISPATCH_ENABLED)` and `journey runner is disabled on this instance (JOURNEY_RUNNER_ENABLED)`, and none of `message dispatch started`, `campaign executor started` or `journey runner started` (Release 1, as in §5.2 step 7), and verify `/health/ready` (§9 step 1).
 
 ## 8. Shutdown
 
@@ -179,15 +179,15 @@ It refuses (exit 1, `user activation refused: <reason>`) unless the operator is 
 1. **Health**: `curl -fsS http://127.0.0.1:3001/health/ready` → `"status":"ok"` (PostgreSQL and Redis up); the console answers on `https://<console host>/login`.
 2. **Credential refusal**: `$C run --rm --no-deps -e DATABASE_DISPATCH_PASSWORD=acc_dispatch_dev_password api` exits with `DATABASE_DISPATCH_PASSWORD must not be the development password when APP_ENV=staging`; with an empty value it is refused as too short.
 3. **Operator sign-in** over HTTPS.
-4. **Onboarding**: the operator creates an organization, its administrator (`org_admin`) and a provider assignment; activates the administrator (§5a).
-5. **Send**: the organization administrator sends a WhatsApp message; the console's settlement monitor reaches `PROVIDER_ACCEPTED` with no other action.
-6. **Isolation**: another organization's administrator gets `404` for that message.
-7. **Least privilege**: a `read_only` member gets `403` on send.
-8. **Failure handling**: a provider error falls back to the next provider (accepted, 2 attempts); with every provider failing the message ends `FAILED`.
+4. **Onboarding**: the operator creates an organization and its administrator (`org_admin`) and activates the administrator (§5a). Release 1 creates no provider and no provider assignment (item 5).
+5. **Outbound refusal (Release 1)**: first record `SELECT count(*) FROM messages`, `SELECT count(*) FROM providers`, `SELECT count(*) FROM organization_provider_assignments` (through `$C exec -T postgres psql -U postgres -d acc -Atc`) and the §10 item 7a preflight `SUMMARY`. Then, through the API with each user's access token (`POST /api/v1/auth/login`; the console hides these actions), the organization administrator's send (`POST /api/v1/messages`, organization header set), the operator's provider-assignment creation (`POST /api/v1/organizations/<id>/provider-assignments`) and the operator's provider creation (`POST /api/v1/providers`) each answer `409` with error code `MESSAGING_NOT_AVAILABLE`. Afterwards the three counts and the preflight `SUMMARY` are unchanged.
+6. **Isolation**: the first organization's administrator creates a template; another organization's administrator gets `404` (`RESOURCE_NOT_FOUND`) for it, and `403` (`TENANCY_CONTEXT_MISMATCH`) when selecting the first organization.
+7. **Least privilege**: a `read_only` member gets `403` (`AUTHZ_SCOPE_DENIED`) on inviting a user (`POST /api/v1/users`) and on creating a template. Under Release 1 its send answers `409 MESSAGING_NOT_AVAILABLE`, because the release refusal comes before the send permission check; the send permission itself is covered by the automated suites below, which run with the flag off.
+8. **Failure handling**: not applicable in Release 1. No provider can be created or assigned (item 5), so there is no provider fallback to exercise.
 9. **Audit**: the organization administrator's Audit Logs show the organization, the invitation and the grant.
-10. **Restart**: `$C stop api && $C up -d --wait api` — the log shows `Shutdown complete`, the API is healthy again, and every message is in a final state with an empty dispatch queue.
+10. **Restart**: `$C stop api && $C up -d --wait api` — the log shows `Shutdown complete`, the API is healthy again, the log again shows the three `… is disabled on this instance (…)` lines of §5.2 step 7, and the preflight `SUMMARY` is unchanged.
 
-Automated equivalents run against disposable clones: `apps/api/test/org-admin-onboarding.sec-spec.ts`, `user-activation.sec-spec.ts`, `dispatch-worker.int-spec.ts`, `messages-api.int-spec.ts`, the full API security suite, `env.schema.spec.ts` / `dispatch-credential.spec.ts`, and `apps/web/e2e/whatsapp-console.spec.ts` (WA-01–WA-06).
+Automated equivalents run against disposable clones: `apps/api/test/release-messaging-disabled.int-spec.ts` (Release 1 refusals with no state change), `apps/api/test/org-admin-onboarding.sec-spec.ts`, `user-activation.sec-spec.ts`, `dispatch-worker.int-spec.ts`, `messages-api.int-spec.ts`, the full API security suite, `env.schema.spec.ts` / `dispatch-credential.spec.ts`, and `apps/web/e2e/whatsapp-console.spec.ts` (WA-01–WA-06).
 
 ## 10. Deployment checklist
 
@@ -199,7 +199,7 @@ Automated equivalents run against disposable clones: `apps/api/test/org-admin-on
 | 4 | Firewall | only 443 (+80 for ACME) and restricted SSH inbound |
 | 5 | Secrets | `deploy/release.env` filled, mode 600, every secret generated for this host |
 | 6 | Images | both built (§5.1), IDs recorded, `ACC_VERSION` set |
-| 7 | Database | §5.2 steps 1–6 pass, history proof exact, both index gates `present, exact and valid` |
+| 7 | Database | §5.2 steps 1–6 pass, history proof exact, all four index gates `present, exact and valid` |
 | 7a | Outbound preflight (Release 1) | Before start (item 8), and on an existing database before the release flag goes on: `$C exec -T postgres psql -U postgres -d acc -X -v ON_ERROR_STOP=1 -f - < deploy/r1-outbound-preflight.sql > preflight-<UTC>.txt`, output and its SHA-256 recorded. The script is read-only (`READ ONLY` transaction, ends in `ROLLBACK`) and changes nothing. Fresh install: every `SUMMARY` row `n = 0`; any non-zero row is a stop. Existing database: every `SUMMARY` row with `n > 0` is listed individually (its `DETAIL` rows), explained and given a proposed disposition for CTO review; nothing is cancelled, disabled, paused, deleted or otherwise changed without separate written CTO approval |
 | 8 | Start + health | §5.2 step 7 and §9.1 |
 | 9 | Acceptance | §9.2–9.10 pass |
