@@ -7,6 +7,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { CampaignStatusBadge } from './campaign-status-badge';
 import { CampaignChannelBadge } from './campaign-channel-badge';
 import { type CampaignRecord } from '@/lib/campaigns';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 export interface CampaignDetailViewProps {
   readonly campaign: CampaignRecord;
@@ -75,10 +76,16 @@ export function CampaignDetailView({ campaign, defaultTab = 'overview' }: Campai
           <button
             type="button"
             disabled
-            title="Backend campaign dispatch engine arrives with Phase 8B backend"
+            title={
+              isMessagingDisabledInRelease()
+                ? NOT_AVAILABLE_IN_RELEASE
+                : 'Backend campaign dispatch engine arrives with Phase 8B backend'
+            }
             className="rounded-lg bg-acc-surface-raised px-3.5 py-2 text-xs font-semibold text-acc-text-secondary opacity-60 cursor-not-allowed"
           >
-            Dispatch (Backend Pending)
+            {isMessagingDisabledInRelease()
+              ? NOT_AVAILABLE_IN_RELEASE
+              : 'Dispatch (Backend Pending)'}
           </button>
         </div>
       </div>

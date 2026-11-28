@@ -9,6 +9,12 @@ export interface HumanizedError {
 }
 
 const ERROR_CODE_MAP: Record<string, { title: string; message: string }> = {
+  // Release 1 (CTO decision G-1/G-2): the API's refusal while RELEASE_MESSAGING_DISABLED is on.
+  MESSAGING_NOT_AVAILABLE: {
+    title: 'Not available in this release',
+    message:
+      'Message sending, provider activation and outbound automation are not available in this release.',
+  },
   // --- Provider Assignments ---
   ASSIGNMENT_PRIORITY_CONFLICT: {
     title: 'Priority Conflict',

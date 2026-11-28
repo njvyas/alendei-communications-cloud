@@ -9,6 +9,8 @@ import { AuthorizationService } from '../auth/authorization.service';
 import { AppException } from '../common/errors/app.exception';
 import { TenantDatabase } from '../database/tenant-database.service';
 import { requireOrganization } from '../workspaces/workspace-administration.service';
+import { AppConfigService } from '../config/app-config.service';
+import { assertMessagingAvailable } from '../common/release/release-messaging';
 
 export type AutomationControlAction = 'pause' | 'resume' | 'revoke';
 
@@ -43,6 +45,7 @@ export class AutomationControlsService {
     private readonly db: TenantDatabase,
     private readonly authorization: AuthorizationService,
     private readonly audit: AuditWriter,
+    private readonly config: AppConfigService,
   ) {}
 
   async status(principal: AuthPrincipal): Promise<AutomationControlView> {
@@ -66,6 +69,9 @@ export class AutomationControlsService {
     action: AutomationControlAction,
     reason: string | undefined,
   ): Promise<AutomationControlView> {
+    // Release 1 (G-1, Gemini F-03): resuming lifts the organisation's automation pause, so it is
+    // refused here for every caller, not only at the route. Pause and revoke stay available.
+    if (action === 'resume') assertMessagingAvailable(this.config);
     const orgId = requireOrganization(principal);
     return this.db.withRequestTenant(async (tx) => {
       await this.assertOrganizationAuthority(tx, principal, orgId);

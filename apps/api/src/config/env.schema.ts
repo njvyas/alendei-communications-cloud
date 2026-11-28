@@ -578,6 +578,23 @@ export function validateEnv(raw: Record<string, unknown>): Env {
   // Checked against the raw input, because after parsing a default is
   // indistinguishable from a choice: production must *state* how many proxy
   // hops sit in front of it rather than inherit one (Gate-B audit, Blocker 5).
+  // Release 1 (G-1, Gemini F-04): a release host must state its messaging posture rather than
+  // inherit the development default (false); production must keep it on for Release 1.
+  if (
+    (parsed.data.APP_ENV === 'staging' || parsed.data.APP_ENV === 'production') &&
+    (raw.RELEASE_MESSAGING_DISABLED === undefined ||
+      String(raw.RELEASE_MESSAGING_DISABLED).trim() === '')
+  ) {
+    problems.push(
+      `RELEASE_MESSAGING_DISABLED must be set explicitly when APP_ENV=${parsed.data.APP_ENV} ` +
+        '(true for Release 1: no outbound sending)',
+    );
+  } else if (parsed.data.APP_ENV === 'production' && !parsed.data.RELEASE_MESSAGING_DISABLED) {
+    problems.push(
+      'RELEASE_MESSAGING_DISABLED=false is refused when APP_ENV=production: Release 1 ships ' +
+        'without outbound sending, and enabling it needs a reviewed change and a separate go/no-go',
+    );
+  }
   if (
     parsed.data.APP_ENV === 'production' &&
     (raw.TRUSTED_PROXY_HOPS === undefined || String(raw.TRUSTED_PROXY_HOPS).trim() === '')

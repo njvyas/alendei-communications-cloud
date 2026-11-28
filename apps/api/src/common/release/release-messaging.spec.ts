@@ -113,6 +113,7 @@ describe('Release 1 G-1: structure', () => {
     });
     expect(guarded.sort()).toEqual(
       [
+        'automation/automation-controls.controller.ts#resume',
         'campaigns/campaigns.controller.ts#dispatch',
         'campaigns/campaigns.controller.ts#resume',
         'campaigns/campaigns.controller.ts#schedule',
@@ -209,6 +210,101 @@ describe('Release 1 G-1: configuration', () => {
       ),
     ]);
   });
+
+  // Gemini F-04: the startup matrix. Release hosts (staging, production) must state the flag;
+  // production must keep it on; development and test keep the old default (off).
+  const STAGING_BASE = {
+    ...MINIMAL_ENV,
+    APP_ENV: 'staging',
+    DATABASE_DISPATCH_PASSWORD: 'a-staging-dispatch-credential',
+  };
+  const PRODUCTION_BASE = {
+    ...MINIMAL_ENV,
+    APP_ENV: 'production',
+    SECRETS_BACKEND: 'vault',
+    CORS_ORIGINS: 'https://console.example.com',
+    LOG_PRETTY: 'false',
+    DATABASE_SSL: 'true',
+    TRUSTED_PROXY_HOPS: '1',
+    DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
+  };
+  const problemsOf = (raw: Record<string, unknown>): string[] => {
+    try {
+      validateEnv(raw);
+      return [];
+    } catch (error) {
+      return [...(error as ConfigurationError).problems];
+    }
+  };
+  const mentions = (problems: string[], needle: string) => problems.some((p) => p.includes(needle));
+
+  it.each([
+    ['development', undefined, true],
+    ['test', undefined, true],
+  ] as const)('APP_ENV=%s with the flag unset starts (default off)', (appEnv, _flag, ok) => {
+    const env = validateEnv({
+      ...MINIMAL_ENV,
+      APP_ENV: appEnv,
+      NODE_ENV: appEnv === 'test' ? 'test' : 'development',
+    });
+    expect(env.RELEASE_MESSAGING_DISABLED).toBe(false);
+    expect(ok).toBe(true);
+  });
+
+  it.each(['staging', 'production'] as const)(
+    'APP_ENV=%s with the flag unset is refused (must be explicit); an empty value is refused by the schema',
+    (appEnv) => {
+      const base = {
+        ...(appEnv === 'staging' ? STAGING_BASE : PRODUCTION_BASE),
+        DISPATCH_WORKER_ENABLED: 'false',
+      };
+      expect(
+        mentions(
+          problemsOf(base),
+          `RELEASE_MESSAGING_DISABLED must be set explicitly when APP_ENV=${appEnv}`,
+        ),
+      ).toBe(true);
+      expect(
+        mentions(
+          problemsOf({ ...base, RELEASE_MESSAGING_DISABLED: '' }),
+          'RELEASE_MESSAGING_DISABLED: Invalid option',
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('APP_ENV=production with the flag false is refused (Release 1)', () => {
+    expect(
+      mentions(
+        problemsOf({ ...PRODUCTION_BASE, RELEASE_MESSAGING_DISABLED: 'false' }),
+        'RELEASE_MESSAGING_DISABLED=false is refused when APP_ENV=production',
+      ),
+    ).toBe(true);
+  });
+
+  it('APP_ENV=staging with the flag explicitly false starts (QA may test either posture)', () => {
+    expect(problemsOf({ ...STAGING_BASE, RELEASE_MESSAGING_DISABLED: 'false' })).toEqual([]);
+  });
+
+  it.each(['staging', 'production'] as const)(
+    'APP_ENV=%s with the flag true: refused while the dispatch loop is at its default; starts with it off',
+    (appEnv) => {
+      const base = appEnv === 'staging' ? STAGING_BASE : PRODUCTION_BASE;
+      expect(
+        mentions(
+          problemsOf({ ...base, RELEASE_MESSAGING_DISABLED: 'true' }),
+          'DISPATCH_WORKER_ENABLED=true contradicts',
+        ),
+      ).toBe(true);
+      expect(
+        problemsOf({
+          ...base,
+          RELEASE_MESSAGING_DISABLED: 'true',
+          DISPATCH_WORKER_ENABLED: 'false',
+        }),
+      ).toEqual([]);
+    },
+  );
 
   it('off: never refuses, whatever else is on', () => {
     expect(

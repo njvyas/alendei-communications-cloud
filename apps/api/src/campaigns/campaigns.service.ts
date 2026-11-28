@@ -39,6 +39,7 @@ import type {
   ScheduleCampaignDto,
   UpdateCampaignDto,
 } from './campaigns.dto';
+import { assertMessagingAvailable } from '../common/release/release-messaging';
 
 export interface ListCampaignsFilter extends ListQueryInput {
   readonly channel?: string;
@@ -468,6 +469,8 @@ export class CampaignsService {
         // 3. Scheduling validation
         const scheduleMode = dto.scheduleMode ?? 'immediate';
         let scheduledAtDate: Date | null = null;
+        // Release 1 (G-1, review F-01b): creating a campaign directly in `scheduled` is a schedule.
+        if (scheduleMode === 'scheduled') assertMessagingAvailable(this.config);
 
         if (scheduleMode === 'scheduled') {
           if (!dto.scheduledAt) {
@@ -670,6 +673,8 @@ export class CampaignsService {
       // transaction, below — and is recorded as its scheduler. Moving back to draft clears the
       // recorded scheduler. Metadata-only updates are unchanged.
       const schedules = updates.status === 'scheduled';
+      // Release 1 (G-1, review F-01): an update into `scheduled` reaches the guarded schedule state.
+      if (schedules) assertMessagingAvailable(this.config);
       if (schedules) {
         updates.scheduledBy = principal.apiKeyId ? null : principal.userId;
         updates.scheduledByApiKeyId = principal.apiKeyId ?? null;

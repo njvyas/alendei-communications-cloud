@@ -16,9 +16,27 @@ import { AppConfigService } from '../../config/app-config.service';
 /**
  * Release 1 (CTO decision G-1, 28-Nov-2026): the routes that can send a message, activate a
  * provider for sending, or start outbound automation execution. The exact set is pinned by
- * `release-messaging.architecture.spec.ts`.
+ * `release-messaging.spec.ts`.
  */
 export const RELEASE_MESSAGING_GUARDED = 'acc:release-messaging-guarded';
+
+/** The one Release 1 refusal: 409 `MESSAGING_NOT_AVAILABLE`, not retryable. */
+export function messagingNotAvailable(): AppException {
+  return new AppException({
+    status: HttpStatus.CONFLICT,
+    code: ERROR_CODES.MESSAGING_NOT_AVAILABLE,
+    message: 'Message sending and outbound automation are not available in this release.',
+  });
+}
+
+/**
+ * For the paths inside a service that reach the same outbound state as a guarded route through an
+ * unguarded one (a campaign created or updated into `scheduled`; an active journey's version
+ * promoted on publish). Throws the same refusal as the interceptor while the flag is on.
+ */
+export function assertMessagingAvailable(config: AppConfigService): void {
+  if (config.release.messagingDisabled) throw messagingNotAvailable();
+}
 
 /** Marks a route as refused while `RELEASE_MESSAGING_DISABLED` is on. */
 export const ReleaseMessagingGuarded = () => SetMetadata(RELEASE_MESSAGING_GUARDED, true);
@@ -41,11 +59,7 @@ export class ReleaseMessagingInterceptor implements NestInterceptor {
       this.config.release.messagingDisabled &&
       this.reflector.get<boolean>(RELEASE_MESSAGING_GUARDED, context.getHandler()) === true
     ) {
-      throw new AppException({
-        status: HttpStatus.CONFLICT,
-        code: ERROR_CODES.MESSAGING_NOT_AVAILABLE,
-        message: 'Message sending and outbound automation are not available in this release.',
-      });
+      throw messagingNotAvailable();
     }
     return next.handle();
   }

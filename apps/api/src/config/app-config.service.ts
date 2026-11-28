@@ -190,12 +190,12 @@ export class AppConfigService {
     } as const;
   }
 
-  /** Phase 8B PR 8B-3b: the campaign executor, off by default (`campaignDispatchProblems`). */
   /** Release 1 (CTO decision G-1): message sending and outbound execution switched off. */
   get release() {
     return { messagingDisabled: this.get('RELEASE_MESSAGING_DISABLED') } as const;
   }
 
+  /** Phase 8B PR 8B-3b: the campaign executor, off by default (`campaignDispatchProblems`). */
   get campaigns() {
     return {
       dispatchEnabled: this.get('CAMPAIGN_DISPATCH_ENABLED'),

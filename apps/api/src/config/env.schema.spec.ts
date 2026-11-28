@@ -17,6 +17,12 @@ const MINIMAL_ENV = {
   AUTH_JWT_SECRET_REF: 'env:ACC_DEV_JWT_SECRET',
 } as const;
 
+/** Release 1 (Gemini F-04): a staging or production host states its messaging posture explicitly. */
+const RELEASE_POSTURE = {
+  RELEASE_MESSAGING_DISABLED: 'true',
+  DISPATCH_WORKER_ENABLED: 'false',
+} as const;
+
 describe('validateEnv', () => {
   it('accepts a minimal development environment and applies defaults', () => {
     const env = validateEnv({ ...MINIMAL_ENV });
@@ -94,9 +100,10 @@ describe('validateEnv', () => {
 
   describe('dispatch credential (B3)', () => {
     const SECRET = 'a-staging-dispatch-credential';
-    const STAGING = { ...MINIMAL_ENV, APP_ENV: 'staging' } as const;
+    const STAGING = { ...MINIMAL_ENV, ...RELEASE_POSTURE, APP_ENV: 'staging' } as const;
     const PRODUCTION = {
       ...MINIMAL_ENV,
+      ...RELEASE_POSTURE,
       APP_ENV: 'production',
       SECRETS_BACKEND: 'vault',
       CORS_ORIGINS: 'https://console.example.com',
@@ -239,6 +246,7 @@ describe('validateEnv', () => {
       expect(
         problemsOf({
           ...MINIMAL_ENV,
+          ...RELEASE_POSTURE,
           APP_ENV: 'staging',
           DATABASE_DISPATCH_PASSWORD: 'a-non-development-dispatch-credential',
           BILLING_ENFORCEMENT_ENABLED: 'false',
@@ -467,6 +475,7 @@ describe('validateEnv', () => {
     const SECRET = 'a-staging-delivery-credential';
     const STAGING = {
       ...MINIMAL_ENV,
+      ...RELEASE_POSTURE,
       APP_ENV: 'staging',
       DATABASE_DISPATCH_PASSWORD: 'a-staging-dispatch-credential',
     } as const;
@@ -579,6 +588,7 @@ describe('validateEnv', () => {
   describe('production hardening', () => {
     const PRODUCTION = {
       ...MINIMAL_ENV,
+      ...RELEASE_POSTURE,
       APP_ENV: 'production',
       SECRETS_BACKEND: 'vault',
       CORS_ORIGINS: 'https://console.example.com',

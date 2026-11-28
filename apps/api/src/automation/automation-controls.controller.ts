@@ -9,6 +9,7 @@ import { AutomationControlSchema } from '../openapi/openapi-schemas';
 import { requestPrincipal } from '../workspaces/workspaces.controller';
 import { AutomationControlDto } from './automation-controls.dto';
 import { AutomationControlsService } from './automation-controls.service';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 const AT_ORG =
   'the target is the request organization (organisation scope, never a workspace grant)';
@@ -46,6 +47,7 @@ export class AutomationControlsController {
   }
 
   @Post('resume')
+  @ReleaseMessagingGuarded()
   @HttpCode(HttpStatus.OK)
   @RequiresPermission(PERMISSIONS.CAMPAIGNS_MANAGE, { target: 'deferred', because: AT_ORG })
   @AcceptedCredentials('userSession')

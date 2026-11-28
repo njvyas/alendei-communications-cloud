@@ -18,6 +18,7 @@ import { RECOMMENDED_CDP_TAGS } from '@/lib/cdp';
 import { useSession } from '@/lib/session-store';
 import { useModalDialog } from '@/components/ui/dialog';
 import { toast } from '@/lib/toast';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 export interface CampaignCreateDialogProps {
   readonly open: boolean;
@@ -93,6 +94,10 @@ export function CampaignCreateDialog({
   const effectiveTag = selectedTag === 'custom' ? customTag.trim() : selectedTag;
 
   const handleSubmit = async (e: React.FormEvent) => {
+    if (scheduleMode === 'scheduled' && isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setErrorMessage(null);
 
@@ -499,7 +504,11 @@ export function CampaignCreateDialog({
                 className="mt-1.5 w-full rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 text-sm text-[var(--color-ink)] focus:border-acc-primary focus:outline-none"
               >
                 <option value="immediate">Immediate Dispatch</option>
-                <option value="scheduled">Schedule for Future Time</option>
+                <option value="scheduled" disabled={isMessagingDisabledInRelease()}>
+                  {isMessagingDisabledInRelease()
+                    ? `Schedule for Future Time (${NOT_AVAILABLE_IN_RELEASE})`
+                    : 'Schedule for Future Time'}
+                </option>
               </select>
 
               {scheduleMode === 'scheduled' && (

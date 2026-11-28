@@ -61,6 +61,9 @@ describe('OpenAPI exposure mode', () => {
       TRUSTED_PROXY_HOPS: '1',
       DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
       OPENAPI_UI_ENABLED: 'true',
+      // Release 1 (Gemini F-04): production states its messaging posture explicitly.
+      RELEASE_MESSAGING_DISABLED: 'true',
+      DISPATCH_WORKER_ENABLED: 'false',
     };
     const env = validateEnv(production);
     expect(env.OPENAPI_UI_ENABLED).toBe(true);

@@ -27,6 +27,13 @@ name: ${ACC_PROJECT:-acc}
 x-api: &api
   image: acc-api:${ACC_VERSION:?set ACC_VERSION to the image tag being released}
   env_file: ${ACC_ENV_FILE:-release.env}
+  # Release 1 (CTO decision G-1, Gemini F-04): pinned here, so a wrong release.env value cannot
+  # turn delivery on (compose `environment` overrides `env_file`). Change only with the R1.1 go.
+  environment:
+    RELEASE_MESSAGING_DISABLED: 'true'
+    DISPATCH_WORKER_ENABLED: 'false'
+    CAMPAIGN_DISPATCH_ENABLED: 'false'
+    JOURNEY_RUNNER_ENABLED: 'false'
   networks: [internal]
   depends_on:
     postgres: { condition: service_healthy }

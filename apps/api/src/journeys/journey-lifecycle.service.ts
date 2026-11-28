@@ -23,6 +23,8 @@ import { TenantDatabase } from '../database/tenant-database.service';
 import { JourneyAccess, type JourneyRow, type VersionRow } from './journey-access';
 import { JourneyValidation } from './journey-validation';
 import { loadJourneyView } from './journey-views';
+import { assertMessagingAvailable } from '../common/release/release-messaging';
+import { AppConfigService } from '../config/app-config.service';
 
 const AUDIT_ACTION: Record<JourneyLifecycleAction, string> = {
   activate: JOURNEY_AUDIT_ACTIONS.ACTIVATED,
@@ -60,6 +62,7 @@ export class JourneyLifecycleService {
     private readonly access: JourneyAccess,
     private readonly authorization: AuthorizationService,
     private readonly validation: JourneyValidation,
+    private readonly config: AppConfigService,
   ) {}
 
   async transition(
@@ -129,6 +132,9 @@ export class JourneyLifecycleService {
     version: VersionRow,
   ): Promise<Record<string, unknown> | null> {
     if (journey.status !== 'active' && journey.status !== 'paused') return null;
+    // Release 1 (G-1, review F-02): promoting an active journey's version makes it runnable. A
+    // paused journey's promotion is not runnable until resume, which is itself guarded.
+    if (journey.status === 'active') assertMessagingAvailable(this.config);
     await this.assertRunnable(tx, principal, journey, version, { revalidate: false });
     const previous = journey.activeVersionId;
     const triggerStatus = journey.status === 'active' ? 'active' : 'paused';

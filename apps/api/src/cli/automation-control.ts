@@ -277,6 +277,25 @@ function credentialService(): CredentialService {
   } as never);
 }
 
+/**
+ * Release 1 (G-1, Gemini F-03): `resume` lifts an organisation's automation pause, so the operator
+ * path refuses it like the API does. Fail closed: refused when `RELEASE_MESSAGING_DISABLED=true`,
+ * and when it is unset on staging or production (where the API requires it explicitly).
+ */
+export function assertAutomationResumeAllowed(
+  command: AutomationControlCommand,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (command !== 'resume') return;
+  const flag = env.RELEASE_MESSAGING_DISABLED?.trim();
+  const releaseHost = env.APP_ENV === 'staging' || env.APP_ENV === 'production';
+  if (flag === 'true' || (releaseHost && (flag === undefined || flag === ''))) {
+    throw new AutomationControlRefusal(
+      'resume is not available in this release (RELEASE_MESSAGING_DISABLED)',
+    );
+  }
+}
+
 export async function main(
   argv: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -288,6 +307,7 @@ export async function main(
     parsed.confirmEnvironment,
     parsed.command !== 'status',
   );
+  assertAutomationResumeAllowed(parsed.command, env);
   const adminUrl = env.DATABASE_ADMIN_URL;
   if (!adminUrl?.trim()) {
     throw new CommandLineError(
