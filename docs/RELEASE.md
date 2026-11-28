@@ -82,7 +82,8 @@ VERSION=$(date +%Y.%m.%d)-$(git rev-parse --short HEAD)
 docker build -f deploy/api.Dockerfile -t acc-api:$VERSION .
 docker build -f deploy/web.Dockerfile \
   --build-arg NEXT_PUBLIC_API_BASE_URL=https://<console host>/api/v1 \
-  --build-arg NEXT_PUBLIC_APP_ENV=staging -t acc-web:$VERSION .
+  --build-arg NEXT_PUBLIC_APP_ENV=staging \
+  --build-arg NEXT_PUBLIC_RELEASE_MESSAGING_DISABLED=true -t acc-web:$VERSION .
 docker image inspect --format '{{.Id}}' acc-api:$VERSION acc-web:$VERSION   # record both
 ```
 
@@ -197,15 +198,16 @@ Automated equivalents run against disposable clones: `apps/api/test/org-admin-on
 | 5 | Secrets | `deploy/release.env` filled, mode 600, every secret generated for this host |
 | 6 | Images | both built (§5.1), IDs recorded, `ACC_VERSION` set |
 | 7 | Database | §5.2 steps 1–6 pass, history proof exact, both index gates `present, exact and valid` |
+| 7a | Outbound preflight (Release 1) | Before start (item 8), and on an existing database before the release flag goes on: `$C exec -T postgres psql -U postgres -d acc -X -v ON_ERROR_STOP=1 -f - < deploy/r1-outbound-preflight.sql > preflight-<UTC>.txt`, output and its SHA-256 recorded. The script is read-only (`READ ONLY` transaction, ends in `ROLLBACK`) and changes nothing. Fresh install: every `SUMMARY` row `n = 0`; any non-zero row is a stop. Existing database: every `SUMMARY` row with `n > 0` is listed individually (its `DETAIL` rows), explained and given a proposed disposition for CTO review; nothing is cancelled, disabled, paused, deleted or otherwise changed without separate written CTO approval |
 | 8 | Start + health | §5.2 step 7 and §9.1 |
 | 9 | Acceptance | §9.2–9.10 pass |
 | 10 | Backups | first `pg_dump` taken and copied off-host; schedule set |
-| 11 | Post-deployment | 24 h: health green, no `dispatch cycle failed` or `recovered expired dispatch leases` in `$C logs api` beyond isolated cases, queue empty between sends |
+| 11 | Post-deployment (Release 1, no outbound delivery) | 24 h: health green; `$C config` shows `RELEASE_MESSAGING_DISABLED=true` and `DISPATCH_WORKER_ENABLED`, `CAMPAIGN_DISPATCH_ENABLED`, `JOURNEY_RUNNER_ENABLED` all `false` for `api`; the item 7a preflight re-run gives the same `SUMMARY` as before deployment (fresh install: every `n = 0`) and `SELECT count(*) FROM messages` is unchanged; sending and outbound actions answer `409 MESSAGING_NOT_AVAILABLE` |
 | 12 | Rollback ready | previous image IDs recorded (none on first install) and §7 understood |
 
 ## 11. Known limitations of the controlled MVP
 
-- **Release 1 (CTO decision G-1, 28-Nov-2026): no outbound delivery.** `release.env` sets `RELEASE_MESSAGING_DISABLED=true` and `DISPATCH_WORKER_ENABLED=false`. Message sending, provider create/enable/test-send, provider-assignment create/update/enable, campaign dispatch/schedule/resume and journey activate/resume/enrolment answer `409 MESSAGING_NOT_AVAILABLE` (after authentication, before validation or any write); startup refuses the flag with any sending or execution loop on. The console hides these actions (G-2); the backend refusal is authoritative.
+- **Release 1 (CTO decision G-1, 28-Nov-2026): no outbound delivery.** `deploy/compose.release.yml` enforces four settings for every service built from the API image: `RELEASE_MESSAGING_DISABLED=true`, `DISPATCH_WORKER_ENABLED=false`, `CAMPAIGN_DISPATCH_ENABLED=false` and `JOURNEY_RUNNER_ENABLED=false` (compose `environment` overrides `release.env`, so an edited `release.env` cannot change them; they change only with the Release 1.1 go). Message sending, provider create/enable/test-send, provider-assignment create/update/enable, campaign dispatch/schedule/resume and journey activate/resume/enrolment answer `409 MESSAGING_NOT_AVAILABLE` (after authentication, before validation or any write); startup refuses the flag with any sending or execution loop on. The console hides these actions (G-2); the backend refusal is authoritative.
 
 - Simulator only: nothing reaches a real WhatsApp, SMS or RCS recipient.
 - Users are activated by the operator (§5a); no self-service invitation or password reset.
