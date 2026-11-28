@@ -31,6 +31,7 @@ import {
   JourneyStatsQueryDto,
   ListJourneyExecutionsDto,
 } from './journeys.dto';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 const AT_WORKSPACE = 'the target is the workspace resolved from path';
 
@@ -45,6 +46,7 @@ export class JourneyExecutionsController {
   constructor(private readonly executions: JourneyExecutionsService) {}
 
   @Post('enrollments')
+  @ReleaseMessagingGuarded()
   @RequiresPermission(PERMISSIONS.JOURNEYS_MANAGE, { target: 'deferred', because: AT_WORKSPACE })
   @HttpCode(HttpStatus.OK)
   @AcceptedCredentials('userSession', 'apiKey')

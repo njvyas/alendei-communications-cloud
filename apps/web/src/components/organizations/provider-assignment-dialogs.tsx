@@ -11,6 +11,7 @@ import {
 import { humanizeApiError } from '@/lib/error-mapping';
 import { AccessibleDialog } from '@/components/ui/dialog';
 import { ActionFeedback, type ActionFeedbackMessage } from '@/components/ui/action-feedback';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 // -----------------------------------------------------------------------------
 // 1. Assign Provider Dialog
@@ -102,6 +103,10 @@ export function AssignProviderDialog({
   };
 
   const handleSubmit = async (e: FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setFeedback(null);
 
@@ -278,10 +283,15 @@ export function AssignProviderDialog({
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting || !selectedProviderId}
+                disabled={isSubmitting || !selectedProviderId || isMessagingDisabledInRelease()}
                 className="rounded-md bg-[var(--color-accent)] px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
               >
-                {isSubmitting ? 'Assigning…' : 'Assign Provider'}
+                {isMessagingDisabledInRelease() ? (
+                  NOT_AVAILABLE_IN_RELEASE
+                ) : (
+                  <>{isSubmitting ? 'Assigning…' : 'Assign Provider'}</>
+                )}
               </button>
             </div>
           </form>
@@ -331,6 +341,10 @@ export function UpdatePriorityDialog({
   if (!assignment) return null;
 
   const handleSubmit = async (e: FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setFeedback(null);
 
@@ -455,10 +469,15 @@ export function UpdatePriorityDialog({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || priority === ''}
+              disabled={isSubmitting || priority === '' || isMessagingDisabledInRelease()}
               className="rounded-md bg-[var(--color-accent)] px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+              title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
             >
-              {isSubmitting ? 'Saving…' : 'Save Priority'}
+              {isMessagingDisabledInRelease() ? (
+                NOT_AVAILABLE_IN_RELEASE
+              ) : (
+                <>{isSubmitting ? 'Saving…' : 'Save Priority'}</>
+              )}
             </button>
           </div>
         </form>
@@ -507,6 +526,7 @@ export function ToggleAssignmentDialog({
   const isDisable = action === 'disable';
 
   const handleConfirm = async () => {
+    if (!isDisable && isMessagingDisabledInRelease()) return;
     setFeedback(null);
     try {
       setIsSubmitting(true);
@@ -603,18 +623,27 @@ export function ToggleAssignmentDialog({
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={isSubmitting}
+            disabled={isSubmitting || (!isDisable && isMessagingDisabledInRelease())}
             className={`rounded-md px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 ${
               isDisable ? 'bg-[var(--color-bad)]' : 'bg-[var(--color-accent)]'
             }`}
+            title={
+              !isDisable && isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined
+            }
           >
-            {isSubmitting
-              ? isDisable
-                ? 'Disabling…'
-                : 'Enabling…'
-              : isDisable
-                ? 'Disable Assignment'
-                : 'Enable Assignment'}
+            {!isDisable && isMessagingDisabledInRelease() ? (
+              NOT_AVAILABLE_IN_RELEASE
+            ) : (
+              <>
+                {isSubmitting
+                  ? isDisable
+                    ? 'Disabling…'
+                    : 'Enabling…'
+                  : isDisable
+                    ? 'Disable Assignment'
+                    : 'Enable Assignment'}
+              </>
+            )}
           </button>
         </div>
       </div>

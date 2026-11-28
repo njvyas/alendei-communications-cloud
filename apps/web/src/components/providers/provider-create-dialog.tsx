@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, channelsApi, providersApi } from '@/lib/api-client';
 import { useModalDialog } from '@/components/ui/dialog';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 interface ProviderCreateDialogProps {
   open: boolean;
@@ -38,6 +39,10 @@ export function ProviderCreateDialog({
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setErrorMessage(null);
 
@@ -200,10 +205,17 @@ export function ProviderCreateDialog({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || !name.trim() || !channelId}
+              disabled={
+                isSubmitting || !name.trim() || !channelId || isMessagingDisabledInRelease()
+              }
               className="rounded-md bg-[var(--color-accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+              title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
             >
-              {isSubmitting ? 'Creating…' : 'Create Provider'}
+              {isMessagingDisabledInRelease() ? (
+                NOT_AVAILABLE_IN_RELEASE
+              ) : (
+                <>{isSubmitting ? 'Creating…' : 'Create Provider'}</>
+              )}
             </button>
           </div>
         </form>

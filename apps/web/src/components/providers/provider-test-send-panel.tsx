@@ -11,6 +11,7 @@ import {
 import { SIMULATOR_BEHAVIORS, type SimulatorBehavior } from '@acc/contracts';
 import { Card, CardDescription, CardTitle } from '@/components/ui/card';
 import { ProviderCircuitBadge, ProviderHealthBadge } from './provider-status-badge';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 interface ProviderTestSendPanelProps {
   provider: ProviderDetailView;
@@ -35,6 +36,10 @@ export function ProviderTestSendPanel({ provider, canTestSend }: ProviderTestSen
   }, [circuitCountdown]);
 
   const handleSubmit = async (e: React.FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -151,14 +156,25 @@ export function ProviderTestSendPanel({ provider, canTestSend }: ProviderTestSen
 
         <button
           type="submit"
-          disabled={isSubmitting || (circuitCountdown !== null && circuitCountdown > 0)}
+          disabled={
+            isSubmitting ||
+            (circuitCountdown !== null && circuitCountdown > 0) ||
+            isMessagingDisabledInRelease()
+          }
           className="rounded-md bg-[var(--color-accent)] px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
+          title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
         >
-          {isSubmitting
-            ? 'Sending…'
-            : circuitCountdown !== null && circuitCountdown > 0
-              ? `Circuit Cooldown (${circuitCountdown}s)`
-              : 'Execute Test Send'}
+          {isMessagingDisabledInRelease() ? (
+            NOT_AVAILABLE_IN_RELEASE
+          ) : (
+            <>
+              {isSubmitting
+                ? 'Sending…'
+                : circuitCountdown !== null && circuitCountdown > 0
+                  ? `Circuit Cooldown (${circuitCountdown}s)`
+                  : 'Execute Test Send'}
+            </>
+          )}
         </button>
       </form>
 

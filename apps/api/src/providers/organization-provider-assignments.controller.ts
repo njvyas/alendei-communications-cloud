@@ -25,6 +25,7 @@ import {
   UpdateOrganizationProviderAssignmentDto,
 } from './organization-provider-assignments.dto';
 import { OrganizationProviderAssignmentsService } from './organization-provider-assignments.service';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 /**
  * Organization Provider Assignments controller (Phase 3.2, ADR-014 §4, P3-D01–D05).
@@ -74,6 +75,7 @@ export class OrganizationProviderAssignmentsController {
   }
 
   @Post()
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_MANAGE, {
     target: 'deferred',
@@ -96,6 +98,7 @@ export class OrganizationProviderAssignmentsController {
   }
 
   @Patch(':assignmentId')
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_MANAGE, {
     target: 'deferred',
@@ -141,6 +144,7 @@ export class OrganizationProviderAssignmentsController {
   }
 
   @Post(':assignmentId/enable')
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_MANAGE, {
     target: 'deferred',
@@ -150,7 +154,7 @@ export class OrganizationProviderAssignmentsController {
   @AcceptedCredentials('userSession')
   @ApiOperation({ summary: 'Enable an assignment (reinstate as active candidate)' })
   @ApiData(OrganizationProviderAssignmentSchema)
-  @ApiErrors(400, 401, 403, 404, 429)
+  @ApiErrors(400, 401, 403, 404, 409, 429)
   async enable(
     @Param('orgId', new ParseUUIDPipe()) orgId: string,
     @Param('assignmentId', new ParseUUIDPipe()) assignmentId: string,

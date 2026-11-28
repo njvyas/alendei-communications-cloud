@@ -205,6 +205,8 @@ Automated equivalents run against disposable clones: `apps/api/test/org-admin-on
 
 ## 11. Known limitations of the controlled MVP
 
+- **Release 1 (CTO decision G-1, 28-Nov-2026): no outbound delivery.** `release.env` sets `RELEASE_MESSAGING_DISABLED=true` and `DISPATCH_WORKER_ENABLED=false`. Message sending, provider create/enable/test-send, provider-assignment create/update/enable, campaign dispatch/schedule/resume and journey activate/resume/enrolment answer `409 MESSAGING_NOT_AVAILABLE` (after authentication, before validation or any write); startup refuses the flag with any sending or execution loop on. The console hides these actions (G-2); the backend refusal is authoritative.
+
 - Simulator only: nothing reaches a real WhatsApp, SMS or RCS recipient.
 - Users are activated by the operator (§5a); no self-service invitation or password reset.
 - Reseller administrators cannot appoint organization administrators (§2).

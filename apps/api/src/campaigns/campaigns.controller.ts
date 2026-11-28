@@ -30,6 +30,7 @@ import {
   UpdateCampaignDto,
 } from './campaigns.dto';
 import { CampaignsService } from './campaigns.service';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 const AT_WORKSPACE = 'the target is the workspace resolved from path';
 
@@ -121,6 +122,7 @@ export class CampaignsController {
   }
 
   @Post(':campaignId/dispatch')
+  @ReleaseMessagingGuarded()
   @RequiresPermission(PERMISSIONS.CAMPAIGNS_MANAGE, { target: 'deferred', because: AT_WORKSPACE })
   @HttpCode(HttpStatus.OK)
   @AcceptedCredentials('userSession', 'apiKey')
@@ -167,6 +169,7 @@ export class CampaignsController {
   }
 
   @Post(':campaignId/schedule')
+  @ReleaseMessagingGuarded()
   @RequiresPermission(PERMISSIONS.CAMPAIGNS_MANAGE, { target: 'deferred', because: AT_WORKSPACE })
   @HttpCode(HttpStatus.OK)
   @AcceptedCredentials('userSession', 'apiKey')
@@ -213,6 +216,7 @@ export class CampaignsController {
   }
 
   @Post(':campaignId/resume')
+  @ReleaseMessagingGuarded()
   @RequiresPermission(PERMISSIONS.CAMPAIGNS_MANAGE, { target: 'deferred', because: AT_WORKSPACE })
   @HttpCode(HttpStatus.OK)
   @AcceptedCredentials('userSession', 'apiKey')

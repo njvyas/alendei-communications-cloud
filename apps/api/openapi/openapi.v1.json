@@ -2955,6 +2955,7 @@
               "JOURNEY_TRIGGER_NOT_API",
               "JOURNEY_EXECUTION_NOT_FOUND",
               "JOURNEY_EXECUTION_ENDED",
+              "MESSAGING_NOT_AVAILABLE",
               "WEBHOOK_NOT_ACCEPTED",
               "WEBHOOK_PAYLOAD_INVALID",
               "WEBHOOK_PAYLOAD_TOO_LARGE",
@@ -22835,6 +22836,33 @@
               }
             },
             "description": "Not found, or not visible to the caller — indistinguishable by design (`RESOURCE_NOT_FOUND`).",
+            "headers": {
+              "X-Correlation-Id": {
+                "$ref": "#/components/headers/X-Correlation-Id"
+              },
+              "X-RateLimit-Limit": {
+                "$ref": "#/components/headers/X-RateLimit-Limit.general"
+              },
+              "X-RateLimit-Remaining": {
+                "$ref": "#/components/headers/X-RateLimit-Remaining.general"
+              },
+              "X-RateLimit-Reset": {
+                "$ref": "#/components/headers/X-RateLimit-Reset.general"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflicts with the current state (named by `error.code`; lifecycle conflicts carry `details.status`).",
             "headers": {
               "X-Correlation-Id": {
                 "$ref": "#/components/headers/X-Correlation-Id"

@@ -27,6 +27,7 @@ import { requestPrincipal } from '../workspaces/workspaces.controller';
 import { ListMessagesQueryDto } from './dto/list-messages.dto';
 import { SendMessageDto } from './dto/send-message.dto';
 import { MessagesService } from './messages.service';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 const AT_ORG = 'the target is the request organization';
 
@@ -36,6 +37,7 @@ export class MessagesController {
   constructor(private readonly messages: MessagesService) {}
 
   @Post()
+  @ReleaseMessagingGuarded()
   @RequiresPermission(PERMISSIONS.MESSAGES_SEND, { target: 'deferred', because: AT_ORG })
   @HttpCode(HttpStatus.ACCEPTED)
   @AcceptedCredentials('userSession', 'apiKey')

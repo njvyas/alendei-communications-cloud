@@ -8,6 +8,7 @@ import { toast } from '@/lib/toast';
 import { useCanSendMessages, useSession } from '@/lib/session-store';
 import { resolveActiveWorkspaceId } from '@/components/contacts/workspace-selection';
 import { approvedWhatsAppTemplates, findWhatsAppChannelId } from './whatsapp-templates';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 interface WhatsAppSendPanelProps {
   onMessageDispatched: (messageId: string) => void;
@@ -105,6 +106,10 @@ export function WhatsAppSendPanel({
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setErrorMessage(null);
 
@@ -409,11 +414,16 @@ export function WhatsAppSendPanel({
           <div className="flex justify-end pt-2">
             <button
               type="submit"
-              disabled={isSubmitting || !canSendMessages}
+              disabled={isSubmitting || !canSendMessages || isMessagingDisabledInRelease()}
               data-testid="send-message-btn"
               className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 shadow-xs"
+              title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
             >
-              {isSubmitting ? 'Enqueuing Message…' : 'Send WhatsApp Message'}
+              {isMessagingDisabledInRelease() ? (
+                NOT_AVAILABLE_IN_RELEASE
+              ) : (
+                <>{isSubmitting ? 'Enqueuing Message…' : 'Send WhatsApp Message'}</>
+              )}
             </button>
           </div>
         </form>

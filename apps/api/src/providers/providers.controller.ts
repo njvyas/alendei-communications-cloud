@@ -47,6 +47,7 @@ import { ProviderRegistryService } from './provider-registry.service';
 import { ProviderWebhookIngressService } from './provider-webhook-ingress.service';
 import { ProviderSimulatorTriggerService } from './provider-simulator-trigger.service';
 import { INGRESS_KEY_HEADER } from '../webhooks/ingress-path';
+import { ReleaseMessagingGuarded } from '../common/release/release-messaging';
 
 /**
  * Provider registry (Phase 2.1), test-send (2.2) and health/circuit (2.3) —
@@ -97,6 +98,7 @@ export class ProvidersController {
   }
 
   @Post()
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_MANAGE, {
     target: 'deferred',
@@ -150,6 +152,7 @@ export class ProvidersController {
   }
 
   @Post(':id/enable')
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_MANAGE, {
     target: 'deferred',
@@ -247,6 +250,7 @@ export class ProvidersController {
   }
 
   @Post(':id/test-send')
+  @ReleaseMessagingGuarded()
   @OptionalTenantContext()
   @RequiresPermission(PERMISSIONS.PROVIDERS_TEST_SEND, {
     target: 'deferred',

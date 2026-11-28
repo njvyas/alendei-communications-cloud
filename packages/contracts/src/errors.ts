@@ -330,6 +330,14 @@ export const ERROR_CODES = {
   /** 8C-2: the execution has already ended (completed, exited or failed) and cannot be cancelled. */
   JOURNEY_EXECUTION_ENDED: 'JOURNEY_EXECUTION_ENDED',
 
+  // --- Release 1 (CTO decision G-1, 28-Nov-2026) ------------------------------
+  /**
+   * `RELEASE_MESSAGING_DISABLED` is on: message sending, provider activation and outbound
+   * automation execution are not available in this release (409). Refused after authentication,
+   * before validation or any write.
+   */
+  MESSAGING_NOT_AVAILABLE: 'MESSAGING_NOT_AVAILABLE',
+
   // --- Generic -------------------------------------------------------------
 
   // Phase 5.0 provider webhook ingress (design spec Rev 2 §E). The 401 code is the same for

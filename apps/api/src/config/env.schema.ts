@@ -119,6 +119,15 @@ export const envSchema = z.object({
    * an API-only replica, or a test that drives the dispatcher itself.
    */
   DISPATCH_WORKER_ENABLED: booleanFromEnv.default(true),
+  /**
+   * Release 1 (CTO decision G-1, 28-Nov-2026): when true, the routes marked
+   * `@ReleaseMessagingGuarded()` (message send, provider create/enable/test-send, assignment
+   * create/update/enable, campaign dispatch/schedule/resume, journey activate/resume/enrol) answer
+   * 409 `MESSAGING_NOT_AVAILABLE`. Startup refuses it together with the dispatch, campaign or
+   * journey loop switched on (`releaseMessagingProblems`). Default false: development and tests
+   * are unchanged.
+   */
+  RELEASE_MESSAGING_DISABLED: booleanFromEnv.default(false),
   DISPATCH_WORKER_POLL_INTERVAL_MS: positiveInt.min(50).max(60_000).default(1_000),
   /**
    * Claims per cycle. Capped at 10: a batch shares one 30 s lease, which is
@@ -489,6 +498,27 @@ function journeyTriggerProcessingProblems(env: Env): string[] {
   return problems;
 }
 
+/**
+ * Release 1 (CTO decision G-1): `RELEASE_MESSAGING_DISABLED=true` contradicts any loop that
+ * sends or executes outbound work, so the start is refused rather than one of them winning.
+ */
+export function releaseMessagingProblems(env: Env): string[] {
+  if (!env.RELEASE_MESSAGING_DISABLED) return [];
+  const contradicting = (
+    [
+      ['DISPATCH_WORKER_ENABLED', env.DISPATCH_WORKER_ENABLED],
+      ['CAMPAIGN_DISPATCH_ENABLED', env.CAMPAIGN_DISPATCH_ENABLED],
+      ['JOURNEY_RUNNER_ENABLED', env.JOURNEY_RUNNER_ENABLED],
+    ] as const
+  )
+    .filter(([, on]) => on)
+    .map(([name]) => name);
+  return contradicting.map(
+    (name) =>
+      `${name}=true contradicts RELEASE_MESSAGING_DISABLED=true: message sending and outbound execution are disabled in this release, so nothing that sends or executes may run`,
+  );
+}
+
 function productionHardening(env: Env): string[] {
   if (env.APP_ENV !== 'production') return [];
   const problems: string[] = [];
@@ -543,6 +573,7 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     ...journeyRunnerProblems(parsed.data),
     ...journeyTriggerProcessingProblems(parsed.data),
     ...campaignDispatchProblems(parsed.data),
+    ...releaseMessagingProblems(parsed.data),
   ];
   // Checked against the raw input, because after parsing a default is
   // indistinguishable from a choice: production must *state* how many proxy

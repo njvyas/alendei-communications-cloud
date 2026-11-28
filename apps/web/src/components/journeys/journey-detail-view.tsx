@@ -22,6 +22,7 @@ import { JourneyExecutionsView } from './journey-executions-view';
 import { JourneyNodeStatisticsView } from './journey-node-statistics-view';
 import { JourneyVersionsView } from './journey-versions-view';
 import { AccessibleDialog } from '@/components/ui/dialog';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 export interface JourneyDetailViewProps {
   readonly journey: JourneyRecord;
@@ -87,6 +88,7 @@ export function JourneyDetailView({
   const currentVersion: JourneyVersionRecord | null = versionData?.data ?? null;
 
   const handleEnrol = async () => {
+    if (isMessagingDisabledInRelease()) return;
     if (!contactIdsText.trim() || isEnrolling) return;
     setIsEnrolling(true);
     setEnrolResult(null);
@@ -136,6 +138,7 @@ export function JourneyDetailView({
   };
 
   const handleLifecycleAction = async (action: 'activate' | 'pause' | 'resume' | 'archive') => {
+    if ((action === 'activate' || action === 'resume') && isMessagingDisabledInRelease()) return;
     if (!canManage || isTransitioning) return;
     setIsTransitioning(true);
     try {
@@ -230,10 +233,15 @@ export function JourneyDetailView({
                 <button
                   type="button"
                   onClick={() => handleLifecycleAction('activate')}
-                  disabled={isTransitioning}
+                  disabled={isTransitioning || isMessagingDisabledInRelease()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-500 focus:outline-hidden disabled:opacity-50"
+                  title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
                 >
-                  Activate Journey
+                  {isMessagingDisabledInRelease() ? (
+                    NOT_AVAILABLE_IN_RELEASE
+                  ) : (
+                    <>Activate Journey</>
+                  )}
                 </button>
               )}
 
@@ -252,10 +260,11 @@ export function JourneyDetailView({
                 <button
                   type="button"
                   onClick={() => handleLifecycleAction('resume')}
-                  disabled={isTransitioning}
+                  disabled={isTransitioning || isMessagingDisabledInRelease()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-500 focus:outline-hidden disabled:opacity-50"
+                  title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
                 >
-                  Resume Journey
+                  {isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : <>Resume Journey</>}
                 </button>
               )}
 
@@ -509,10 +518,15 @@ export function JourneyDetailView({
             <button
               type="button"
               onClick={handleEnrol}
-              disabled={isEnrolling || !contactIdsText.trim()}
+              disabled={isEnrolling || !contactIdsText.trim() || isMessagingDisabledInRelease()}
               className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 focus:outline-hidden disabled:opacity-50"
+              title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
             >
-              {isEnrolling ? 'Enrolling…' : 'Enrol Contacts'}
+              {isMessagingDisabledInRelease() ? (
+                NOT_AVAILABLE_IN_RELEASE
+              ) : (
+                <>{isEnrolling ? 'Enrolling…' : 'Enrol Contacts'}</>
+              )}
             </button>
           )}
         </div>

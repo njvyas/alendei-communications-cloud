@@ -16,6 +16,7 @@ import { HttpConventionsModule } from './common/http/http.module';
 import { IamModule } from './iam/iam.module';
 import { IdempotencyModule } from './idempotency/idempotency.module';
 import { HttpMetricsInterceptor } from './observability/http-metrics.interceptor';
+import { ReleaseMessagingInterceptor } from './common/release/release-messaging';
 import { LoggingModule } from './observability/logging.module';
 import { ObservabilityModule } from './observability/observability.module';
 import { RbacModule } from './rbac/rbac.module';
@@ -90,6 +91,8 @@ import { OPENAPI_MODULES } from './openapi/openapi.module';
     { provide: APP_PIPE, useValue: validationPipe() },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
     { provide: APP_INTERCEPTOR, useClass: HttpMetricsInterceptor },
+    // Release 1 (CTO decision G-1): refuses @ReleaseMessagingGuarded routes when RELEASE_MESSAGING_DISABLED.
+    { provide: APP_INTERCEPTOR, useClass: ReleaseMessagingInterceptor },
   ],
 })
 export class AppModule implements NestModule {

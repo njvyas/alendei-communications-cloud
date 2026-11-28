@@ -5,6 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, providersApi, type ProviderDetailView } from '@/lib/api-client';
 import type { ProviderTransition } from '@acc/contracts';
 import { useModalDialog } from '@/components/ui/dialog';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 interface ProviderTransitionDialogProps {
   open: boolean;
@@ -57,6 +58,7 @@ export function ProviderTransitionDialog({
   const details = TRANSITION_DETAILS[transition];
 
   const handleConfirm = async () => {
+    if (transition === 'enable' && isMessagingDisabledInRelease()) return;
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -145,10 +147,19 @@ export function ProviderTransitionDialog({
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={isSubmitting}
+            disabled={isSubmitting || (transition === 'enable' && isMessagingDisabledInRelease())}
             className={`rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${details.confirmClass}`}
+            title={
+              transition === 'enable' && isMessagingDisabledInRelease()
+                ? NOT_AVAILABLE_IN_RELEASE
+                : undefined
+            }
           >
-            {isSubmitting ? 'Updating…' : details.actionLabel}
+            {transition === 'enable' && isMessagingDisabledInRelease() ? (
+              NOT_AVAILABLE_IN_RELEASE
+            ) : (
+              <>{isSubmitting ? 'Updating…' : details.actionLabel}</>
+            )}
           </button>
         </div>
       </div>

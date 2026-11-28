@@ -15,6 +15,7 @@ import { useCanSendMessages, useSession } from '@/lib/session-store';
 import { resolveActiveWorkspaceId } from '@/components/contacts/workspace-selection';
 import { useModalDialog } from '@/components/ui/dialog';
 import { toast } from '@/lib/toast';
+import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
 
 export interface MessageDispatchDialogProps {
   readonly open: boolean;
@@ -121,6 +122,10 @@ export function MessageDispatchDialog({
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
+    if (isMessagingDisabledInRelease()) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     setErrorMessage(null);
 
@@ -549,10 +554,15 @@ export function MessageDispatchDialog({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || !canSend}
+              disabled={isSubmitting || !canSend || isMessagingDisabledInRelease()}
               className="rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 transition-colors shadow-xs"
+              title={isMessagingDisabledInRelease() ? NOT_AVAILABLE_IN_RELEASE : undefined}
             >
-              {isSubmitting ? 'Dispatching…' : 'Send Message'}
+              {isMessagingDisabledInRelease() ? (
+                NOT_AVAILABLE_IN_RELEASE
+              ) : (
+                <>{isSubmitting ? 'Dispatching…' : 'Send Message'}</>
+              )}
             </button>
           </div>
         </form>
