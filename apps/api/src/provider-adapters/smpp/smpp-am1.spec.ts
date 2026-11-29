@@ -300,15 +300,17 @@ describe('AM-1: generic SMPP engine against the in-repository fake SMSC', () => 
     h = await harness();
   });
   afterEach(() =>
-    // Bounded teardown: a hang in close() is a defect, reported with its timeline.
-    diagnosed('teardown', h, () =>
-      Promise.race([
+    // Bounded teardown: a hang in close() is a defect, reported with its timeline. The bound's
+    // timer is cleared once close() settles, so no handle outlives the test.
+    diagnosed('teardown', h, () => {
+      let bound: NodeJS.Timeout | undefined;
+      return Promise.race([
         h.close(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('teardown did not finish within 5 s')), 5_000),
-        ),
-      ]),
-    ),
+        new Promise<never>((_, reject) => {
+          bound = setTimeout(() => reject(new Error('teardown did not finish within 5 s')), 5_000);
+        }),
+      ]).finally(() => clearTimeout(bound));
+    }),
   );
 
   it('binds as a transceiver with the credential resolved by reference, and keeps the link with enquire_link', async () => {
