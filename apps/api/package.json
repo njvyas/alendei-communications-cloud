@@ -45,6 +45,7 @@
     "@opentelemetry/resources": "^2.11.0",
     "@opentelemetry/sdk-node": "^0.222.0",
     "@opentelemetry/semantic-conventions": "^1.43.0",
+    "@semyonf/smpp": "1.8.0",
     "@types/cookie-parser": "^1.4.10",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",

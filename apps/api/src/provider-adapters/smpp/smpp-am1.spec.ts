@@ -1,0 +1,723 @@
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import {
+  calculateSmsSegments,
+  type ProviderAdapterContext,
+  type ProviderSubmission,
+  type ProviderSubmissionResult,
+} from '@acc/contracts';
+
+import { FakeSmsc } from './test/fake-smsc';
+import { ProviderCredentialCache } from '../../secrets/provider-credential';
+import type { SecretsPort } from '../../secrets/secrets.port';
+import { CircuitAdmissions, CircuitAdmissionRequired } from '../circuit-admission';
+import { signHttpReceipt } from '../http-receipt/http-receipt';
+import { validateHttpReceiptProfile, type HttpReceiptProfile } from '../http-receipt/profile';
+import { RealSubmissionTimer } from '../submission-timer';
+import { validateSmppProfile, type SmppProfile } from './profile';
+import type { SmppReceiptRecord, SmppSessionEvent } from './session';
+import { SmppAdapter, type SmppProviderConfig } from './smpp.adapter';
+
+/**
+ * AM-1 — the first end-to-end demonstration of the generic SMPP engine, against the
+ * in-repository fake SMSC on loopback (owner authorisation 27-Nov-2026, item 6). Every
+ * submission goes through the guarded `send()` with a genuine admission permit.
+ *
+ * Synthetic data only: the bind secret and receipt key are generated at run time, recipients
+ * are reserved test numbers, and nothing leaves 127.0.0.1. This demonstrates the engine
+ * against ACC's own fake; it says nothing about compatibility with any real SMSC.
+ *
+ * Timing: the profiles below shorten the keepalive, response and backoff settings below the
+ * validator's production minimums (by spreading a validated profile), so the demonstration
+ * runs in seconds. Everything else is the validated profile.
+ */
+jest.setTimeout(20_000);
+
+const PROVIDER = '01900000-0000-7000-8000-0000000000a1';
+const PROVIDER_SAR = '01900000-0000-7000-8000-0000000000a2';
+const PROVIDER_PAYLOAD = '01900000-0000-7000-8000-0000000000a3';
+const PROVIDER_NO_RECEIPTS = '01900000-0000-7000-8000-0000000000a4';
+const BIND_REF = 'env:SMPP_AM1_BIND_REF';
+const RECIPIENT = '+919000000001';
+const DLT = {
+  entityId: '1101000000000000001',
+  templateId: '1107000000000000001',
+  headerId: 'ACCTST',
+};
+const TM_CHAIN = '1001,1002';
+
+/**
+ * The demonstration's response timeout (enquire_link and submit_sm). Test-only; the production
+ * default stays 10 s (`SMPP_PROFILE_DEFAULTS`). The stability run sets it through
+ * `SMPP_AM1_RESPONSE_TIMEOUT_MS` to characterise behaviour under load, and writes a diagnostic
+ * timeline for every failure to `SMPP_AM1_DIAG_DIR` when that is set.
+ */
+const DEMO_RESPONSE_TIMEOUT_MS = Number(process.env.SMPP_AM1_RESPONSE_TIMEOUT_MS ?? 400);
+const DIAG_DIR = process.env.SMPP_AM1_DIAG_DIR;
+
+interface Harness {
+  readonly fake: FakeSmsc;
+  readonly adapter: SmppAdapter;
+  readonly bindSecret: string;
+  readonly receiptKey: Buffer;
+  readonly receiptProfile: HttpReceiptProfile;
+  readonly logs: SmppSessionEvent[];
+  readonly timeline: { t: number; side: 'acc'; event: string; detail?: unknown }[];
+  readonly receipts: SmppReceiptRecord[];
+  readonly secretResolutions: string[];
+  readonly results: ProviderSubmissionResult[];
+  send(
+    text: string,
+    options?: { providerId?: string; timeoutMs?: number; submissionId?: string },
+  ): Promise<ProviderSubmissionResult>;
+  bound(providerId?: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+async function until(check: () => boolean, ms = 5_000, what = 'condition'): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function smppProfile(port: number, patch: Record<string, unknown> = {}): SmppProfile {
+  const r = validateSmppProfile({
+    host: '127.0.0.1',
+    port,
+    transport: 'tcp',
+    systemId: 'acctest',
+    credentialRef: BIND_REF,
+    dlt: {
+      entityIdTag: 0x1400,
+      templateIdTag: 0x1401,
+      tmChain: { tag: 0x1402, value: TM_CHAIN },
+      valueFormat: 'octet',
+    },
+    clientReferenceTlvTag: 0x1500,
+    ...patch,
+  });
+  if (!r.profile) throw new Error(r.errors.join('; '));
+  // Demonstration timing (see the header): below the production minimums on purpose.
+  return {
+    ...r.profile,
+    enquireLinkIntervalSeconds: 0.15,
+    responseTimeoutMs: DEMO_RESPONSE_TIMEOUT_MS,
+    reconnect: { initialDelayMs: 20, maxDelayMs: 200 },
+    throughputPerSecond: 200,
+  };
+}
+
+function receiptProfile(): HttpReceiptProfile {
+  const r = validateHttpReceiptProfile(
+    {
+      signature: {
+        algorithm: 'hmac-sha256',
+        header: 'x-receipt-signature',
+        encoding: 'hex',
+        timestampHeader: 'x-receipt-timestamp',
+        keyRefs: ['env:SMPP_AM1_RECEIPT_KEY_REF'],
+      },
+      envelope: { mode: 'array' },
+      fields: { clientReference: 'ref', status: 'stat', providerMessageId: 'id' },
+      statusMap: { DELIVRD: 'delivered', UNDELIV: 'undelivered' },
+    },
+    'sms',
+  );
+  if (!r.profile) throw new Error(r.errors.join('; '));
+  return r.profile;
+}
+
+async function harness(): Promise<Harness> {
+  const bindSecret = randomBytes(4).toString('hex'); // 8 characters, generated per run
+  const receiptKey = randomBytes(32);
+  const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
+  const secretResolutions: string[] = [];
+  const secrets: SecretsPort = {
+    backend: 'env',
+    resolve: async (reference) => {
+      secretResolutions.push(reference);
+      if (reference !== BIND_REF) throw new Error('unknown reference');
+      return bindSecret;
+    },
+  };
+  const logs: SmppSessionEvent[] = [];
+  const timeline: Harness['timeline'] = [];
+  const receipts: SmppReceiptRecord[] = [];
+  const results: ProviderSubmissionResult[] = [];
+  const rp = receiptProfile();
+  const providers = new Map<string, SmppProviderConfig>([
+    [PROVIDER, { smpp: smppProfile(fake.port), receipts: rp }],
+    [PROVIDER_SAR, { smpp: smppProfile(fake.port, { concatenation: 'sar' }), receipts: rp }],
+    [
+      PROVIDER_PAYLOAD,
+      { smpp: smppProfile(fake.port, { concatenation: 'message_payload' }), receipts: rp },
+    ],
+    [PROVIDER_NO_RECEIPTS, { smpp: smppProfile(fake.port) }],
+  ]);
+  const adapter = new SmppAdapter({
+    providers,
+    bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+    receiptKeys: async () => [receiptKey],
+    random: () => 0.5,
+    log: (e) => {
+      logs.push(e);
+      const { event, session: _s, ...detail } = e;
+      timeline.push({ t: performance.now(), side: 'acc', event, detail });
+    },
+    onReceipt: (r) => receipts.push(r),
+  });
+  const timer = new RealSubmissionTimer();
+  const ledger = new CircuitAdmissions(timer);
+  const issuer = ledger.claimIssuer();
+  const redeemer = ledger.claimRedeemer();
+  let counter = 0;
+
+  const send: Harness['send'] = async (text, options = {}) => {
+    const providerId = options.providerId ?? PROVIDER;
+    const a = calculateSmsSegments(text);
+    const submission: ProviderSubmission = {
+      submissionId:
+        options.submissionId ??
+        `01900000-0000-7000-8000-${(++counter).toString(16).padStart(12, '0')}`,
+      correlationId: `am1-${counter}`,
+      channel: 'sms',
+      recipient: RECIPIENT,
+      content: { text },
+      sms: { dlt: DLT, encoding: a.encoding, segments: a.segmentCount },
+    };
+    const context: ProviderAdapterContext = {
+      providerId,
+      adapterKey: 'smpp',
+      channel: 'sms',
+      capabilities: {},
+    };
+    const admission = issuer.issue({
+      providerId,
+      adapterKey: 'smpp',
+      channel: 'sms',
+      capabilities: {},
+      ticket: { generation: 1, probeId: null },
+      circuitPolicyVersion: 1,
+    });
+    const permit = redeemer.authorize(redeemer.redeem(admission, submission), adapter);
+    const result = await adapter.send(context, submission, {
+      timeoutMs: options.timeoutMs ?? 2_000,
+      permit,
+    });
+    results.push(result);
+    return result;
+  };
+
+  const bound = async (providerId = PROVIDER) => {
+    const session = adapter.session(providerId)!;
+    await until(() => session.state === 'bound', 5_000, 'bound');
+  };
+
+  return {
+    fake,
+    adapter,
+    bindSecret,
+    receiptKey,
+    receiptProfile: rp,
+    logs,
+    timeline,
+    receipts,
+    secretResolutions,
+    results,
+    send,
+    bound,
+    close: async () => {
+      await adapter.closeAll();
+      await fake.stop();
+    },
+  };
+}
+
+/** The redaction sweep run after every scenario (item 6, last bullet). */
+function assertRedacted(h: Harness, texts: readonly string[]): void {
+  const observable = JSON.stringify({
+    logs: h.logs,
+    receipts: h.receipts,
+    results: h.results,
+    binds: h.fake.binds,
+  });
+  expect(observable).not.toContain(h.bindSecret);
+  expect(observable).not.toContain(h.receiptKey.toString('hex'));
+  expect(observable).not.toContain('919000000001');
+  for (const t of texts) expect(observable).not.toContain(t);
+}
+
+/**
+ * Runs a scenario; on failure writes the merged ACC/SMSC timeline (relative ms, codes only —
+ * the redaction rules hold for diagnostics too) to `SMPP_AM1_DIAG_DIR`, then rethrows.
+ */
+async function diagnosed(name: string, h: Harness, scenario: () => Promise<void>): Promise<void> {
+  const started = performance.now();
+  try {
+    await scenario();
+  } catch (error) {
+    if (DIAG_DIR) {
+      mkdirSync(DIAG_DIR, { recursive: true });
+      const events = [...h.timeline, ...h.fake.timeline]
+        .sort((a, b) => a.t - b.t)
+        .map((e) => ({ ...e, t: Math.round((e.t - started) * 10) / 10 }));
+      writeFileSync(
+        join(DIAG_DIR, `${name}-${process.pid}-${Date.now()}.json`),
+        JSON.stringify(
+          {
+            scenario: name,
+            responseTimeoutMs: DEMO_RESPONSE_TIMEOUT_MS,
+            error: String((error as Error).message).slice(0, 2_000),
+            connections: h.fake.connections,
+            sessionState: h.adapter.session(PROVIDER)?.state,
+            events,
+          },
+          null,
+          1,
+        ),
+      );
+    }
+    throw error;
+  }
+}
+
+const accepted = (r: ProviderSubmissionResult) => {
+  if (r.outcome !== 'accepted') throw new Error(`expected accepted, got ${JSON.stringify(r)}`);
+  return r;
+};
+const rejected = (r: ProviderSubmissionResult) => {
+  if (r.outcome !== 'rejected') throw new Error(`expected rejected, got ${JSON.stringify(r)}`);
+  return r;
+};
+
+describe('AM-1: generic SMPP engine against the in-repository fake SMSC', () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await harness();
+  });
+  afterEach(() =>
+    // Bounded teardown: a hang in close() is a defect, reported with its timeline.
+    diagnosed('teardown', h, () =>
+      Promise.race([
+        h.close(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('teardown did not finish within 5 s')), 5_000),
+        ),
+      ]),
+    ),
+  );
+
+  it('binds as a transceiver with the credential resolved by reference, and keeps the link with enquire_link', async () => {
+    await h.bound();
+    expect(h.fake.binds).toEqual([
+      { command: 'bind_transceiver', systemId: 'acctest', accepted: true },
+    ]);
+    expect(h.secretResolutions).toEqual([BIND_REF]);
+    await until(() => h.fake.enquireLinks.length >= 2, 3_000, 'enquire_link');
+    expect(h.adapter.session(PROVIDER)!.state).toBe('bound');
+    await expect(
+      h.adapter.healthCheck({
+        providerId: PROVIDER,
+        adapterKey: 'smpp',
+        channel: 'sms',
+        capabilities: {},
+      }),
+    ).resolves.toEqual({ healthy: true, latencyMs: 0 });
+    assertRedacted(h, []);
+  });
+
+  it('reconnects after a dropped connection', () =>
+    diagnosed('reconnect-drop', h, async () => {
+      await h.bound();
+      h.fake.dropAll();
+      await until(() => h.logs.some((e) => e.event === 'disconnected'), 3_000, 'disconnect');
+      await until(() => h.fake.connections === 2, 3_000, 'second connection');
+      await h.bound();
+      expect(h.fake.binds.map((b) => b.accepted)).toEqual([true, true]);
+      expect(h.logs.filter((e) => e.event === 'backoff').map((e) => e.delayMs)).toEqual([15]);
+      assertRedacted(h, []);
+    }));
+
+  it('reconnects after an unanswered enquire_link (keepalive failure)', () =>
+    diagnosed('keepalive', h, async () => {
+      await h.bound();
+      await until(() => h.fake.enquireLinks.length >= 1, 3_000, 'first enquire_link');
+      h.fake.answerEnquireLink = false;
+      await until(
+        () => h.logs.some((e) => e.event === 'enquire_link_failed'),
+        3_000,
+        'keepalive failure',
+      );
+      h.fake.answerEnquireLink = true;
+      await until(() => h.fake.connections === 2, 3_000, 'reconnect after keepalive failure');
+      await until(() => h.fake.binds.filter((b) => b.accepted).length === 2, 3_000, 'rebind');
+      await h.bound();
+      expect(h.logs.filter((e) => e.event === 'enquire_link_failed')).toEqual([
+        { session: PROVIDER, event: 'enquire_link_failed', code: 'response_timeout' },
+      ]);
+      // Exactly one keepalive failure: no spurious timeout on the healthy connections.
+      expect(h.fake.connections).toBe(2);
+      assertRedacted(h, []);
+    }));
+
+  it('backs off with growing jittered delays after refused binds, dropping the cached credential each time', () =>
+    diagnosed('refused-binds', h, async () => {
+      await h.bound();
+      const before = h.secretResolutions.length;
+      const logStart = h.logs.length;
+      h.fake.refuseBinds = 2;
+      h.fake.dropAll();
+      await until(() => h.fake.binds.filter((b) => b.accepted).length === 2, 5_000, 'rebind');
+      // random fixed at 0.5: 3/4 of 20, 40, 80 ms.
+      const delays = h.logs
+        .slice(logStart)
+        .filter((e) => e.event === 'backoff')
+        .map((e) => e.delayMs);
+      expect(delays).toEqual([15, 30, 60]);
+      expect(h.logs.slice(logStart).filter((e) => e.event === 'bind_refused')).toEqual([
+        { session: PROVIDER, event: 'bind_refused', commandStatus: '0x0000000e' },
+        { session: PROVIDER, event: 'bind_refused', commandStatus: '0x0000000e' },
+      ]);
+      // The first rebind used the cached credential (under 60 s old); each refusal dropped it,
+      // so the two binds after the refusals resolved it again.
+      expect(h.secretResolutions.length - before).toBe(2);
+      assertRedacted(h, []);
+    }));
+
+  it('submits GSM-7 single-part with DLT TLVs, the tm chain and the client reference; returns the provider message id', async () => {
+    await h.bound();
+    const text = 'Your code is 4821 [AM1]';
+    const r = accepted(
+      await h.send(text, { submissionId: '01900000-0000-7000-8000-00000000c0de' }),
+    );
+    const [s] = h.fake.submits;
+    expect(r.providerMessageId).toBe(s!.messageId);
+    expect(s).toMatchObject({
+      sourceAddr: 'ACCTST',
+      sourceAddrTon: 5,
+      destinationAddr: '919000000001',
+      destAddrTon: 1,
+      esmClass: 0,
+      dataCoding: 0,
+      registeredDelivery: 1,
+      text, // decoded by the library's own GSM 03.38 decoder
+      udh: null,
+    });
+    expect(
+      Object.fromEntries(
+        [...s!.vendorTlvs].map(([t, v]) => [t.toString(16), v.toString('latin1')]),
+      ),
+    ).toEqual({
+      '1400': DLT.entityId,
+      '1401': DLT.templateId,
+      '1402': TM_CHAIN,
+      '1500': '01900000-0000-7000-8000-00000000c0de',
+    });
+    assertRedacted(h, [text]);
+  });
+
+  it('submits GSM-7 multipart with a UDH, splitting at 153 septets without breaking an escape pair', async () => {
+    await h.bound();
+    const text = 'a'.repeat(152) + '€' + ' multipart tail [x]';
+    const r = accepted(await h.send(text));
+    expect(h.fake.submits).toHaveLength(2);
+    const [p1, p2] = h.fake.submits;
+    expect(p1!.udh!.subarray(0, 3)).toEqual(Buffer.from([0x05, 0x00, 0x03]));
+    expect([p1!.udh![4], p1!.udh![5], p2!.udh![4], p2!.udh![5]]).toEqual([2, 1, 2, 2]);
+    expect(p1!.udh![3]).toBe(p2!.udh![3]); // one reference number
+    expect(p1!.esmClass & 0x40).toBe(0x40);
+    expect(p1!.text + p2!.text).toBe(text);
+    expect(p1!.text).toBe('a'.repeat(152));
+    expect(r.providerMessageId).toBe(p1!.messageId);
+    expect(
+      h.fake.submits.every((s) => s.vendorTlvs.get(0x1401)?.toString() === DLT.templateId),
+    ).toBe(true);
+    assertRedacted(h, [text]);
+  });
+
+  it('submits UCS-2 single-part and multipart (data_coding 8), never splitting a surrogate pair', async () => {
+    await h.bound();
+    const single = 'आपका कोड 4821 है';
+    accepted(await h.send(single));
+    expect(h.fake.submits[0]).toMatchObject({ dataCoding: 8, text: single, udh: null });
+
+    const multi = 'क'.repeat(66) + '😀' + 'ख'.repeat(10);
+    accepted(await h.send(multi));
+    const parts = h.fake.submits.slice(1);
+    expect(parts).toHaveLength(2);
+    expect(parts.map((p) => p.dataCoding)).toEqual([8, 8]);
+    expect(parts[0]!.text).toBe('क'.repeat(66));
+    expect(parts[0]!.text + parts[1]!.text).toBe(multi);
+    assertRedacted(h, [single, multi]);
+  });
+
+  it('supports SAR TLV concatenation and message_payload as profile choices', async () => {
+    await h.bound(PROVIDER_SAR);
+    const text = 'b'.repeat(200);
+    accepted(await h.send(text, { providerId: PROVIDER_SAR }));
+    const sar = h.fake.submits.slice(-2);
+    expect(sar.map((s) => s.udh)).toEqual([null, null]);
+    expect(sar.map((s) => [s.sar!.total, s.sar!.seq])).toEqual([
+      [2, 1],
+      [2, 2],
+    ]);
+    expect(sar[0]!.sar!.ref).toBe(sar[1]!.sar!.ref);
+    expect(sar.map((s) => s.text).join('')).toBe(text);
+
+    await h.bound(PROVIDER_PAYLOAD);
+    const before = h.fake.submits.length;
+    accepted(await h.send(text, { providerId: PROVIDER_PAYLOAD }));
+    expect(h.fake.submits.length - before).toBe(1);
+    expect(h.fake.submits.at(-1)!.messagePayloadText).toBe(text);
+  });
+
+  it('classifies permanent errors from the provider, without retrying', async () => {
+    await h.bound();
+    h.fake.script({ kind: 'status', status: 0x0b }, { kind: 'status', status: 0x45 });
+    expect(rejected(await h.send('Hello one')).failure).toEqual({
+      category: 'INVALID_RECIPIENT',
+      retryable: false,
+      providerCode: '0x0000000b',
+      message: 'SMPP submit_sm_resp ESME_RINVDSTADR (0x0000000b)',
+      origin: 'provider',
+    });
+    expect(rejected(await h.send('Hello two')).failure).toMatchObject({
+      category: 'PROVIDER_ERROR',
+      origin: 'provider',
+    });
+    expect(h.fake.submits).toHaveLength(2);
+  });
+
+  it('classifies throttling as RATE_LIMITED and pauses new submissions before the next one', async () => {
+    await h.bound();
+    h.fake.script({ kind: 'status', status: 0x58 });
+    expect(rejected(await h.send('Throttled')).failure).toMatchObject({
+      category: 'RATE_LIMITED',
+      retryable: true,
+      origin: 'provider',
+    });
+    const throttled = h.logs.find((e) => e.event === 'throttled');
+    expect(throttled).toMatchObject({ commandStatus: '0x00000058', delayMs: 15 });
+    const started = performance.now();
+    accepted(await h.send('After the pause'));
+    expect(performance.now() - started).toBeGreaterThanOrEqual(10);
+    expect(h.fake.submits).toHaveLength(2);
+  });
+
+  it('maps a response timeout to TIMEOUT (outcome_unknown) and never resubmits, even after reconnecting', async () => {
+    await h.bound();
+    h.fake.script({ kind: 'silent' });
+    const id = '01900000-0000-7000-8000-0000000071e0';
+    const r = rejected(await h.send('No answer', { submissionId: id }));
+    expect(r.failure).toEqual({
+      category: 'TIMEOUT',
+      retryable: true,
+      providerCode: null,
+      message: 'SMPP submit_sm response not received in time',
+      origin: 'local',
+    });
+    h.fake.dropAll();
+    await until(() => h.fake.connections === 2, 3_000, 'reconnect');
+    await h.bound();
+    await new Promise((r2) => setTimeout(r2, 300));
+    const sent = h.fake.submits.filter((s) => s.vendorTlvs.get(0x1500)?.toString() === id);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('maps a connection dropped mid-submission to UNKNOWN (outcome_unknown), not resubmitted', async () => {
+    await h.bound();
+    h.fake.script({ kind: 'drop' });
+    const id = '01900000-0000-7000-8000-0000000d0d0d';
+    expect(rejected(await h.send('Dropped', { submissionId: id })).failure).toMatchObject({
+      category: 'UNKNOWN',
+      providerCode: null,
+      message: 'SMPP submit_sm outcome unknown (session_closed)',
+    });
+    await h.bound();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(h.fake.submits.filter((s) => s.vendorTlvs.get(0x1500)?.toString() === id)).toHaveLength(
+      1,
+    );
+  });
+
+  it('treats a partly accepted multipart message, or an acceptance without a message id, as outcome unknown', async () => {
+    await h.bound();
+    h.fake.script({ kind: 'accept' }, { kind: 'status', status: 0x08 });
+    expect(rejected(await h.send('c'.repeat(200))).failure).toMatchObject({
+      category: 'UNKNOWN',
+      message: 'SMPP multipart submission partly accepted',
+    });
+    h.fake.script({ kind: 'accept_without_id' });
+    expect(rejected(await h.send('No id')).failure).toMatchObject({
+      category: 'UNKNOWN',
+      message: 'SMPP submit_sm accepted without a usable message id',
+    });
+  });
+
+  it('refuses locally, before anything is sent: not bound by the deadline, unknown provider, wrong channel', async () => {
+    h.fake.refuseBinds = 1_000;
+    const r = rejected(await h.send('Never sent', { timeoutMs: 150 }));
+    expect(r.failure).toMatchObject({ category: 'PROVIDER_ERROR', origin: 'local' });
+    expect(r.failure.message).toBe('SMPP submission not sent (not_bound)');
+    expect(h.fake.submits).toHaveLength(0);
+    expect(
+      rejected(await h.send('x', { providerId: '01900000-0000-7000-8000-0000000000ff' })).failure,
+    ).toMatchObject({ category: 'CONFIGURATION_ERROR', origin: 'local' });
+  });
+
+  it('is reached only through a genuine permit', async () => {
+    await expect(
+      h.adapter.send(
+        { providerId: PROVIDER, adapterKey: 'smpp', channel: 'sms', capabilities: {} },
+        {
+          submissionId: 's',
+          correlationId: 'c',
+          channel: 'sms',
+          recipient: RECIPIENT,
+          content: { text: 'x' },
+        },
+        { timeoutMs: 100, permit: {} as never },
+      ),
+    ).rejects.toBeInstanceOf(CircuitAdmissionRequired);
+    expect(h.fake.submits).toHaveLength(0);
+  });
+
+  it('acknowledges and records deliver_sm receipts as informational only; refuses non-receipts', async () => {
+    await h.bound();
+    const r = accepted(await h.send('Receipt me'));
+    const status = await h.fake.deliver({
+      esm_class: 0x04,
+      short_message: `id:${r.providerMessageId} sub:001 dlvrd:001 submit date:2611271030 done date:2611271031 stat:DELIVRD err:000 text:Receipt me`,
+      receipted_message_id: r.providerMessageId,
+      message_state: 2,
+    });
+    expect(status).toBe(0);
+    await until(() => h.receipts.length === 1, 2_000, 'receipt record');
+    expect(h.receipts[0]).toEqual({
+      session: PROVIDER,
+      trust: 'informational_only',
+      outcome: 'parsed',
+      receipt: {
+        trust: 'informational_only',
+        providerMessageId: r.providerMessageId,
+        stat: 'DELIVRD',
+        observedKind: 'delivered',
+        errorCode: '000',
+        submitted: 1,
+        delivered: 1,
+        submitDate: '2026-11-27T10:30:00.000Z',
+        doneDate: '2026-11-27T10:31:00.000Z',
+      },
+    });
+    expect(h.receipts[0]).not.toHaveProperty('receipt.kind');
+
+    // A mobile-originated message (not a receipt) is refused so the SMSC does not treat it as delivered.
+    expect(await h.fake.deliver({ esm_class: 0x00, short_message: 'Hi' })).toBe(0x65);
+    // An unparseable receipt is still acknowledged, and recorded as refused.
+    expect(await h.fake.deliver({ esm_class: 0x04, short_message: 'garbage' })).toBe(0);
+    await until(() => h.receipts.length === 3, 2_000, 'receipt records');
+    expect(h.receipts.slice(1).map((x) => (x.outcome === 'refused' ? x.reason : 'parsed'))).toEqual(
+      ['not_a_receipt', 'missing_id'],
+    );
+    assertRedacted(h, ['Receipt me']);
+  });
+
+  it('takes trusted receipts only through the signed HTTP hooks, which require the client reference (D-5, H-1)', async () => {
+    const context = {
+      providerId: PROVIDER,
+      adapterKey: 'smpp',
+      channel: 'sms' as const,
+      capabilities: {},
+    };
+    const ref = '01900000-0000-7000-8000-0000000000c1';
+    const body = new TextEncoder().encode(
+      JSON.stringify([
+        { ref, stat: 'DELIVRD', id: 'a1b2c300' },
+        { stat: 'DELIVRD', id: 'a1b2c300' }, // provider message id alone
+      ]),
+    );
+    const now = new Date();
+    const t = String(Math.floor(now.getTime() / 1000));
+    const request = {
+      headers: {
+        'x-receipt-signature': signHttpReceipt(h.receiptProfile, h.receiptKey, t, body),
+        'x-receipt-timestamp': t,
+      },
+      rawBody: body,
+      receivedAt: now,
+    };
+    const verified = await h.adapter.verifyWebhook(context, request);
+    expect(verified.verified).toBe(true);
+    const parsed = h.adapter.parseWebhook(context, { rawBody: body, receivedAt: now });
+    expect(
+      parsed.ok && parsed.elements.map((e) => (e.ok ? e.event.clientReference : e.reason)),
+    ).toEqual([ref, 'missing_reference']);
+    // A forged signature is refused; a provider without a signed receipt profile cannot verify at all.
+    await expect(
+      h.adapter.verifyWebhook(context, {
+        ...request,
+        headers: { ...request.headers, 'x-receipt-signature': '0'.repeat(64) },
+      }),
+    ).resolves.toEqual({ verified: false, reason: 'bad_signature' });
+    await expect(
+      h.adapter.verifyWebhook({ ...context, providerId: PROVIDER_NO_RECEIPTS }, request),
+    ).rejects.toThrow('No signed HTTP receipt profile');
+  });
+});
+
+describe('AM-1: bind credential handling', () => {
+  it('refuses a resolved bind secret SMPP cannot carry, before any bind is sent, and redacts it', async () => {
+    const tooLong = randomBytes(8).toString('hex'); // 16 characters: over the SMPP maximum of 8
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret: tooLong });
+    const logs: SmppSessionEvent[] = [];
+    const secrets: SecretsPort = { backend: 'env', resolve: async () => tooLong };
+    const adapter = new SmppAdapter({
+      providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
+      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      receiptKeys: async () => [],
+      log: (e) => logs.push(e),
+    });
+    adapter.session(PROVIDER);
+    try {
+      await until(() => logs.some((e) => e.event === 'bind_secret_unusable'), 3_000, 'refusal');
+      expect(fake.binds).toEqual([]);
+      expect(JSON.stringify(logs)).not.toContain(tooLong);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('reports an unresolvable credential reference by code only, and never binds', async () => {
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret: 'unused0' });
+    const logs: SmppSessionEvent[] = [];
+    const secrets: SecretsPort = {
+      backend: 'vault', // the reference names env: a backend mismatch fails closed
+      resolve: async () => 'never',
+    };
+    const adapter = new SmppAdapter({
+      providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
+      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      receiptKeys: async () => [],
+      log: (e) => logs.push(e),
+    });
+    adapter.session(PROVIDER);
+    try {
+      await until(() => logs.some((e) => e.event === 'bind_secret_unavailable'), 3_000, 'refusal');
+      expect(logs.find((e) => e.event === 'bind_secret_unavailable')).toEqual({
+        session: PROVIDER,
+        event: 'bind_secret_unavailable',
+        code: 'backend_mismatch',
+      });
+      expect(fake.binds).toEqual([]);
+      expect(JSON.stringify(logs)).not.toContain('SMPP_AM1_BIND_REF');
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+});
