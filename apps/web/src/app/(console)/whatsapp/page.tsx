@@ -1,13 +1,11 @@
 'use client';
 
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { ApiError, messagesApi } from '@/lib/api-client';
+import { ApiError } from '@/lib/api-client';
 import { useCanReadMessages, useCanSendMessages } from '@/lib/session-store';
 import { WhatsAppSendPanel } from '@/components/whatsapp/whatsapp-send-panel';
 import { AttemptHistoryCard } from '@/components/whatsapp/attempt-history-card';
-
-const TERMINAL_STATUSES = ['accepted', 'failed', 'outcome_unknown'];
+import { useMessagePolling } from '@/components/whatsapp/use-message-polling';
 
 export default function WhatsAppPage() {
   const canReadMessages = useCanReadMessages();
@@ -15,24 +13,13 @@ export default function WhatsAppPage() {
 
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
 
-  // Poll active message details while not terminal
-  const { data, isLoading, error, isFetching } = useQuery({
-    queryKey: ['messages', 'detail', activeMessageId],
-    queryFn: ({ signal }) => messagesApi.get(activeMessageId!, signal),
-    enabled: Boolean(canReadMessages && activeMessageId),
-    refetchInterval: (query) => {
-      const status = query.state.data?.data?.status;
-      if (!status || TERMINAL_STATUSES.includes(status)) {
-        return false;
-      }
-      return 1000; // Poll every 1s while in-flight (queued, routing, submitting)
-    },
-  });
-
-  const message = data?.data;
-  const isPolling = Boolean(
-    activeMessageId && message && !TERMINAL_STATUSES.includes(message.status) && isFetching,
-  );
+  // Task A.3: Resilient message polling with 1s interval, timeout, backoff, and 429 handling
+  const { message, isLoading, isPolling, isTimedOut, isRateLimited, error, resetPolling, refetch } =
+    useMessagePolling(activeMessageId, {
+      enabled: Boolean(canReadMessages && activeMessageId),
+      initialIntervalMs: 1000,
+      timeoutMs: 60000,
+    });
 
   if (!canReadMessages && !canSendMessages) {
     return (
@@ -63,6 +50,45 @@ export default function WhatsAppPage() {
       {/* Settlement Monitor (visible if an active message is tracked) */}
       {activeMessageId && (
         <div className="space-y-4">
+          {/* Rate-limit advisory banner */}
+          {isRateLimited && (
+            <div
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-400 flex items-center justify-between"
+              role="status"
+            >
+              <span>
+                Rate limiting encountered (HTTP 429). Polling interval slowed to protect server
+                capacity.
+              </span>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="font-medium underline hover:text-amber-300 ml-2 text-[11px]"
+              >
+                Retry Now
+              </button>
+            </div>
+          )}
+
+          {/* Polling timeout notice */}
+          {isTimedOut && (
+            <div
+              className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-400 flex items-center justify-between"
+              role="status"
+            >
+              <span>
+                Polling paused after 60 seconds. The message is still processing in the background.
+              </span>
+              <button
+                type="button"
+                onClick={resetPolling}
+                className="font-medium underline hover:text-sky-300 ml-2 text-[11px]"
+              >
+                Resume Polling
+              </button>
+            </div>
+          )}
+
           {error ? (
             <div
               className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-400"
