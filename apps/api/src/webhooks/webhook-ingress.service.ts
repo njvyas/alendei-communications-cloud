@@ -18,7 +18,8 @@
  *  8. 200 only once every element is durably recorded; on our own failure a 5xx, and the
  *     provider's retry of the whole request is idempotent element by element (AC-MB-2).
  *
- * Nothing here logs, traces or returns the key or the body.
+ * Nothing here logs, traces or returns the key or the body, and an error line carries the
+ * error's class name and code, never its message (G-6, `safeErrorFacts`).
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
@@ -31,6 +32,7 @@ import {
 import type { Pool } from 'pg';
 
 import { AppException } from '../common/errors/app.exception';
+import { safeErrorFacts } from '../common/errors/safe-error-facts';
 import { DELIVERY_POOL } from '../database/database.tokens';
 import { MetricsService } from '../observability/metrics.service';
 import {
@@ -205,7 +207,8 @@ export class WebhookIngressService {
           providerId: provider.id,
           adapter: provider.adapterKey,
           eventIndex: index,
-          error: error instanceof Error ? error.message : String(error),
+          // G-6: the class name and SQLSTATE only — a driver message can quote a receipt value.
+          ...safeErrorFacts(error),
         });
         throw new AppException({
           status: HttpStatus.SERVICE_UNAVAILABLE,

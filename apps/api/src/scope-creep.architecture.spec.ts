@@ -1214,6 +1214,9 @@ const CATEGORIES: Category[] = [
         'webhook-key-material',
         'webhooks',
       ],
+      // Webhook log-redaction remediation G-5/G-6 (CTO-authorised 29-Nov-2026): the exception
+      // filter imports the ingress template helpers to redact the route and message.
+      'apps/api/src/common/filters/all-exceptions.filter.ts': ['webhooks'],
       'apps/api/src/config/app-config.service.ts': [
         'DATABASE_DELIVERY_PASSWORD',
         'DATABASE_DELIVERY_URL',
@@ -1624,7 +1627,14 @@ const CATEGORIES: Category[] = [
         'webhook_event_outcome',
         'webhook_events',
       ],
-      'apps/api/src/webhooks/ingress-path.ts': ['webhooks', 'x-acc-webhook-ingress-key'],
+      // G-5 (29-Nov-2026): variant recognition of any `webhooks` path segment.
+      'apps/api/src/webhooks/ingress-path.ts': [
+        'WEBHOOK_SEGMENT',
+        'isWebhookLikeUrl',
+        'webhook',
+        'webhooks',
+        'x-acc-webhook-ingress-key',
+      ],
       'apps/api/src/webhooks/provider-webhooks.controller.ts': [
         'ProviderWebhooksController',
         'WebhookIngressService',

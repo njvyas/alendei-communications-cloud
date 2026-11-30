@@ -151,9 +151,16 @@ describe('the header never reaches a log line (real pino-http options)', () => {
     }
     expect(lines.length).toBeGreaterThanOrEqual(4);
     for (const line of lines) expect(line).not.toContain(KEY);
-    // Both the request serializer's header copy and the handler's ad-hoc copy are redacted.
+    // G-1 (29-Nov-2026): the request serializer allow-lists headers, so its copy has no
+    // key header at all; the handler's ad-hoc copy is still censored by the redact list.
+    const requestLines = lines.filter((l) => l.includes('"req":'));
+    expect(requestLines.length).toBeGreaterThanOrEqual(2);
+    for (const line of requestLines) {
+      const req = (JSON.parse(line) as { req: { headers: Record<string, unknown> } }).req;
+      expect(Object.keys(req.headers)).not.toContain(INGRESS_KEY_HEADER);
+    }
     const redacted = lines.filter((l) => l.includes(`"${INGRESS_KEY_HEADER}":"[redacted]"`));
-    expect(redacted.length).toBeGreaterThanOrEqual(4);
+    expect(redacted.length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -337,7 +344,7 @@ describe('query strings never survive on either ingress form', () => {
 
   it.each<[string, string]>([
     [`/api/v1/webhooks/providers?token=${SECRET}`, '/api/v1/webhooks/providers'],
-    [`/api/v1/webhooks/providers/?token=${SECRET}`, '/api/v1/webhooks/providers/'],
+    [`/api/v1/webhooks/providers/?token=${SECRET}`, '/api/v1/webhooks/providers'],
     [`/api/v1/webhooks/providers#${SECRET}`, '/api/v1/webhooks/providers'],
     [
       `/api/v1/webhooks/providers/${KEY}?token=${SECRET}`,
@@ -352,9 +359,20 @@ describe('query strings never survive on either ingress form', () => {
   });
 
   it('other URLs keep their query (unchanged behaviour)', () => {
-    for (const url of ['/api/v1/providers?x=1', '/api/v1/webhooks/providersx?y=2', '/health?z=3']) {
+    for (const url of [
+      '/api/v1/providers?x=1',
+      '/api/v1/providers/x/webhook-ingress-key',
+      '/health?z=3',
+    ]) {
       expect(isIngressUrl(url)).toBe(false);
       expect(redactIngressPath(url)).toBe(url);
+    }
+  });
+
+  it('G-5: any other path under a /webhooks segment is redacted to the fixed placeholder', () => {
+    for (const url of [`/api/v1/webhooks/providersx?y=${SECRET}`, `/api/v1/webhooks/x/${SECRET}`]) {
+      expect(isIngressUrl(url)).toBe(true);
+      expect(redactIngressPath(url)).toBe('[redacted-ingress]');
     }
   });
 

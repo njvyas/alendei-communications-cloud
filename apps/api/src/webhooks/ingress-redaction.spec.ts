@@ -12,9 +12,13 @@ import pinoHttp from 'pino-http';
 import type { AppConfigService } from '../config/app-config.service';
 import { pinoHttpOptions } from '../observability/pino-http-options';
 import { generateIngressKey, hashIngressKey, MAX_INGRESS_KEY_LENGTH } from './ingress-key';
+import { safeErrorFacts } from '../common/errors/safe-error-facts';
 import {
+  INGRESS_REDACTED_PATH,
   INGRESS_ROUTE_TEMPLATE,
   isIngressPath,
+  isIngressUrl,
+  normalizedRequestPath,
   redactIngressPath,
   redactIngressSpan,
 } from './ingress-path';
@@ -26,8 +30,9 @@ describe('redactIngressPath', () => {
   it.each([
     [`/api/v1/webhooks/providers/${KEY}`, '/api/v1/webhooks/providers/:providerKey'],
     [`/api/v1/webhooks/providers/${KEY}?token=${KEY}`, '/api/v1/webhooks/providers/:providerKey'],
-    [`/webhooks/providers/${KEY}#frag`, '/webhooks/providers/:providerKey'],
-    [`/API/V1/WEBHOOKS/PROVIDERS/${KEY}`, '/API/V1/WEBHOOKS/PROVIDERS/:providerKey'],
+    // G-5 (29-Nov-2026): a fixed template, whatever the prefix or letter case of the request.
+    [`/webhooks/providers/${KEY}#frag`, '/api/v1/webhooks/providers/:providerKey'],
+    [`/API/V1/WEBHOOKS/PROVIDERS/${KEY}`, '/api/v1/webhooks/providers/:providerKey'],
   ])('%s → %s', (url, redacted) => {
     expect(isIngressPath(url)).toBe(true);
     expect(redactIngressPath(url)).toBe(redacted);
@@ -35,12 +40,61 @@ describe('redactIngressPath', () => {
   });
 
   it('leaves every other URL, and non-strings, untouched', () => {
-    for (const url of ['/api/v1/providers/abc?x=1', '/health', '/api/v1/webhooks/other/x']) {
+    for (const url of ['/api/v1/providers/abc?x=1', '/health', '/api/v1/webhookservice/x']) {
       expect(isIngressPath(url)).toBe(false);
       expect(redactIngressPath(url)).toBe(url);
     }
     expect(redactIngressPath(undefined)).toBeUndefined();
     expect(redactIngressPath(null)).toBeNull();
+  });
+});
+
+describe('G-5: variants are recognised after decoding, slash-collapsing and lower-casing', () => {
+  it.each([
+    `/api/v1/webhooks/provider%73/${KEY}`,
+    `/api/v1/webhooks/providers%2F${KEY}`,
+    `/api/v1/webhooks/providers%2f${KEY}?x=${KEY}`,
+    `/api/v1/w%2565bhooks/providers/${KEY}`,
+    `/api/v1/%77ebhooks/providers/${KEY}`,
+    `/api/v1/webhooks//providers/${KEY}`,
+    `/api/v1/webhooks\\providers\\${KEY}`,
+    `/api/v1/WEBHOOKS/Providers/${KEY}/extra`,
+    `/api/v1/webhook/providers/${KEY}`,
+    `/api/v1/webhooks/providers%zz/${KEY}`,
+  ])('%s → [redacted-ingress]', (url) => {
+    expect(isIngressUrl(url)).toBe(true);
+    expect(redactIngressPath(url)).toBe(INGRESS_REDACTED_PATH);
+  });
+
+  it('a malformed escape never throws and never hides the path', () => {
+    expect(() => normalizedRequestPath('/api/v1/%E0%A4%A/webhooks/x')).not.toThrow();
+    expect(isIngressUrl('/api/v1/%E0%A4%A/webhooks/x')).toBe(true);
+  });
+
+  it('admin routes that merely contain "webhook" are not ingress', () => {
+    for (const url of [
+      '/api/v1/providers/abc/webhook-ingress-key',
+      '/api/v1/providers/abc/webhook-ingress/enable',
+    ]) {
+      expect(isIngressUrl(url)).toBe(false);
+      expect(redactIngressPath(url)).toBe(url);
+    }
+  });
+});
+
+describe('G-6: safeErrorFacts keeps the class name and a code, never the message', () => {
+  it('a PostgreSQL-shaped error: name and SQLSTATE only', () => {
+    const error = Object.assign(new TypeError(`invalid input syntax: "${KEY}"`), { code: '22P02' });
+    expect(safeErrorFacts(error)).toEqual({ errorName: 'TypeError', errorCode: '22P02' });
+    expect(JSON.stringify(safeErrorFacts(error))).not.toContain(KEY);
+  });
+
+  it('a free-text code is dropped; a non-error is described by its type only', () => {
+    expect(safeErrorFacts(Object.assign(new Error('x'), { code: `bad ${KEY}` }))).toEqual({
+      errorName: 'Error',
+    });
+    expect(safeErrorFacts(KEY)).toEqual({ errorName: 'string' });
+    expect(safeErrorFacts(null)).toEqual({ errorName: 'object' });
   });
 });
 

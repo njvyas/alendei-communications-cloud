@@ -13,7 +13,13 @@ import { ERROR_CODES, isRetryableErrorCode, type ApiErrorResponse } from '@acc/c
 
 import { RequestContext } from '../context/request-context';
 import { AppException } from '../errors/app.exception';
+import { safeErrorFacts } from '../errors/safe-error-facts';
 import { MetricsService } from '../../observability/metrics.service';
+import {
+  INGRESS_REFUSED_MESSAGE,
+  INGRESS_UNIFORM_NOT_FOUND_MESSAGE,
+  ingressTemplate,
+} from '../../webhooks/ingress-path';
 
 interface NormalizedError {
   status: number;
@@ -60,7 +66,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const request = http.getRequest<Request>();
     const correlationId = RequestContext.correlationId();
 
-    const normalized = this.normalize(exception);
+    // Webhook log-redaction remediation G-5/G-6: on any ingress-like URL (either form, or any
+    // encoded, doubled-slash or extra-segment variant of a `/webhooks` path) the route is logged
+    // as a fixed template, a framework exception's message (Nest's 404 is "Cannot POST <path>")
+    // is replaced by a fixed one, and a 5xx line carries the error's class name and code only —
+    // never its message or stack, which can quote request input.
+    const ingressRoute = ingressTemplate(request.originalUrl ?? request.url);
+    const normalized =
+      ingressRoute === null
+        ? this.normalize(exception)
+        : this.forIngress(this.normalize(exception), exception);
     this.countOrganizationStatusRefusal(normalized);
 
     const body: ApiErrorResponse = {
@@ -78,11 +93,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
       code: normalized.code,
       status: normalized.status,
       method: request.method,
-      route: request.route?.path ?? request.path,
+      route: ingressRoute ?? request.route?.path ?? request.path,
       ...normalized.logContext,
     };
 
-    if (normalized.status >= HttpStatus.INTERNAL_SERVER_ERROR) {
+    if (normalized.status >= HttpStatus.INTERNAL_SERVER_ERROR && ingressRoute !== null) {
+      this.logger.error({ ...logPayload, ...safeErrorFacts(exception) });
+    } else if (normalized.status >= HttpStatus.INTERNAL_SERVER_ERROR) {
       this.logger.error(logPayload, exception instanceof Error ? exception.stack : undefined);
     } else {
       this.logger.warn(logPayload);
@@ -114,6 +131,25 @@ export class AllExceptionsFilter implements ExceptionFilter {
       status,
       operation: error.code === ERROR_CODES.ORGANIZATION_LIFECYCLE_CONFLICT ? 'mutation' : 'access',
     });
+  }
+
+  /**
+   * On the ingress, only an `AppException` — built deliberately, with a fixed, path-free message —
+   * keeps its message and details. A framework `HttpException` (Nest's route-not-found 404 echoes
+   * the request path; a parser error can quote the body) gets a fixed message and no details.
+   */
+  private forIngress(normalized: NormalizedError, exception: unknown): NormalizedError {
+    if (exception instanceof AppException || !(exception instanceof HttpException)) {
+      return normalized;
+    }
+    const { details: _details, ...rest } = normalized;
+    return {
+      ...rest,
+      message:
+        normalized.status === HttpStatus.NOT_FOUND
+          ? INGRESS_UNIFORM_NOT_FOUND_MESSAGE
+          : INGRESS_REFUSED_MESSAGE,
+    };
   }
 
   private normalize(exception: unknown): NormalizedError {

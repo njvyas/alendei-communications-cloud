@@ -15,7 +15,8 @@
  * exactly "read at most N bytes".
  *
  * `main.ts` (through `configureApp`) and the test harness both call this one function. A
- * read failure, and any request on the ingress path other than `POST …/<one key segment>` (no
+ * read failure, and any request on the ingress path other than `POST …/<one key segment>` or the
+ * header form — including any encoded or doubled-slash variant of a `/webhooks` path (G-5) — (no
  * handler; Nest's default 404 would echo the path), are answered here as uniform JSON — Nest's
  * exception filter never sees middleware — and never echo or log the path, which carries the key.
  */
@@ -25,7 +26,12 @@ import type { NextFunction, Request, Response } from 'express';
 
 import type { AppConfigService } from '../config/app-config.service';
 import { MetricsService } from '../observability/metrics.service';
-import { isIngressHeaderRoute, isIngressPath, isIngressRoute } from './ingress-path';
+import {
+  INGRESS_UNIFORM_NOT_FOUND_MESSAGE,
+  isIngressHeaderRoute,
+  isIngressRoute,
+  isIngressUrl,
+} from './ingress-path';
 
 /** The exact request bytes on an ingress request (`req.body` is then a Buffer). */
 export function ingressRawBody(request: Request): Buffer | undefined {
@@ -78,14 +84,20 @@ export function configureWebhookBodyParsing(app: INestApplication, config: AppCo
 
   app.use((request: Request, response: Response, next: NextFunction) => {
     const url = request.originalUrl ?? request.url;
+    // G-5: `isIngressUrl` also recognises any percent-encoded, doubled-slash or upper-case
+    // spelling of a `/webhooks` path; only the two exact routes go on to the controller.
+    if (!isIngressUrl(url)) return next();
     const headerForm = isIngressHeaderRoute(url);
-    if (!isIngressPath(url) && !headerForm) return next();
     if (request.method !== 'POST' || !(isIngressRoute(url) || headerForm)) {
       // No handler exists here, and Nest's default 404 message would echo the path — the key.
       // Answer with the same uniform, path-free 404 the disabled ingress gives.
       request.resume();
       response.status(404).json({
-        error: { code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Not found', retryable: false },
+        error: {
+          code: ERROR_CODES.RESOURCE_NOT_FOUND,
+          message: INGRESS_UNIFORM_NOT_FOUND_MESSAGE,
+          retryable: false,
+        },
       });
       return;
     }
