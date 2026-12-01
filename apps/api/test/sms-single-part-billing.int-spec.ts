@@ -17,9 +17,14 @@ import './sms-single-part.env';
  *     text is multipart is refused by the core and recorded as failed with
  *     `SMS_MULTIPART_NOT_ALLOWED` — no message row, queue row, event, ledger fact or reservation.
  *     A single-part campaign on the same organisation sends (control).
+ *   SP-8 (billing on; Gemini review F-2) — dispatch: a queued, reserved SMS whose stored text is
+ *     multipart (as a row queued before the ceiling was lowered would be) is refused by the
+ *     application's own DispatcherService: failed `SMS_MULTIPART_NOT_ALLOWED`, no attempt, no
+ *     provider call, and the reservation released with no charge — wallet back to its start.
  *
- * Nothing is sent to a provider (the dispatch loop is off; simulator providers). Disposable
- * clones only (`scripts/with-db-clone.mjs`).
+ * Nothing is sent to a provider (the dispatch loop is off; simulator providers; SP-8 drives one
+ * claim explicitly and asserts the simulator is never called). Disposable clones only
+ * (`scripts/with-db-clone.mjs`).
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ERROR_CODES, PERMISSIONS, type SmsDltMetadata } from '@acc/contracts';
@@ -34,7 +39,10 @@ import { CampaignDispatchService } from '../src/campaigns/dispatch/campaign-disp
 import { CampaignDispatchWorker } from '../src/campaigns/dispatch/campaign-dispatch.worker';
 import { AppConfigService } from '../src/config/app-config.service';
 import { CredentialService } from '../src/iam/credential.service';
+import { DispatcherService } from '../src/messages/dispatch/dispatcher.service';
+import { SMS_SEGMENT_CEILING } from '../src/messages/dispatch/submission-mapping';
 import { MessageSubmissionCore } from '../src/messages/submission/message-submission.core';
+import { SimulatorAdapter } from '../src/provider-adapters/simulator.adapter';
 import {
   PASSWORD,
   PREFIX,
@@ -296,6 +304,81 @@ describe('D5/E single-part SMS pilot with billing enforcement: reservation and c
       balance: Number(wallet.balance),
     };
   }
+
+  // --- SP-8 with billing enforcement (Gemini review F-2) ----------------------------------------
+  // First in the file, so the dispatch queue holds only this message when it is claimed.
+
+  it('SP-8 (billing on): a queued, reserved multipart SMS is refused at dispatch — no attempt, no provider call, reservation released, no charge', async () => {
+    const dispatcher = h.app.get(DispatcherService);
+    // The production wiring: the application's dispatcher carries the configured ceiling of 1.
+    expect(h.app.get(SMS_SEGMENT_CEILING)).toBe(1);
+    const simulated = jest.spyOn(
+      SimulatorAdapter.prototype as unknown as { simulate: () => unknown },
+      'simulate',
+    );
+    try {
+      const before = await footprint();
+
+      // A real reservation through the send path (one segment, enforcement on) ...
+      const ok = await post('123456', `sp8b-${randomUUID()}`);
+      expect(ok.status).toBe(202);
+      const id = ok.body.data.id as string;
+      const ledgerOf = async () =>
+        (
+          await h.admin.execute<{ entry_type: string; amount: number }>(
+            sql`SELECT entry_type, amount_paise::int AS amount FROM usage_ledger
+                 WHERE message_id = ${id} ORDER BY entry_type`,
+          )
+        ).rows;
+      expect(await ledgerOf()).toEqual([{ entry_type: 'reservation', amount: SMS_PAISE }]);
+      expect((await footprint()).reserved).toBe(before.reserved + SMS_PAISE);
+
+      // ... whose stored text is then multipart: the shape of a row queued before the ceiling
+      // was lowered (the send path can no longer write one).
+      await h.admin.execute(
+        sql`UPDATE messages SET payload = jsonb_set(payload, '{text}', to_jsonb(${'A'.repeat(161)}::text))
+             WHERE id = ${id}`,
+      );
+
+      const [claim] = await dispatcher.claimBatch(1);
+      expect(claim?.messageId).toBe(id);
+      const outcome = await dispatcher.processClaim(claim!);
+
+      const reason =
+        'SMS_MULTIPART_NOT_ALLOWED: stored SMS text needs 2 segments; this deployment dispatches single-part SMS only';
+      expect(outcome).toEqual({ messageId: id, outcome: 'failed', error: reason });
+      const [m] = await h.admin.select().from(schema.messages).where(eq(schema.messages.id, id));
+      expect([m!.status, m!.failureReason, m!.billingEnforced]).toEqual(['failed', reason, true]);
+      expect(
+        await h.admin
+          .select()
+          .from(schema.messageAttempts)
+          .where(eq(schema.messageAttempts.messageId, id)),
+      ).toHaveLength(0);
+      expect(simulated).not.toHaveBeenCalled();
+
+      // Settlement: the reservation is released, nothing is charged, no provider cost exists.
+      expect(await ledgerOf()).toEqual([
+        { entry_type: 'reservation', amount: SMS_PAISE },
+        { entry_type: 'reservation_release', amount: SMS_PAISE },
+      ]);
+      const after = await footprint();
+      expect([after.reserved, after.balance]).toEqual([before.reserved, before.balance]);
+      expect(after.queue).toBe(before.queue);
+      const failedEvents = (
+        await h.admin.execute<{ payload: { reason: string; attempts: number } }>(
+          sql`SELECT payload FROM message_events WHERE message_id = ${id} AND event_type = 'message.failed'`,
+        )
+      ).rows;
+      expect(failedEvents.map((e) => e.payload)).toEqual([{ reason, attempts: 0 }]);
+
+      // Permanent and idempotent: nothing left to claim, and the money does not move again.
+      expect(await dispatcher.claimBatch(1)).toEqual([]);
+      expect(await ledgerOf()).toHaveLength(2);
+    } finally {
+      simulated.mockRestore();
+    }
+  });
 
   // --- SP-6 -------------------------------------------------------------------------------------
 
