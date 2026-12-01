@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import {
   ConfigurationError,
   DEVELOPMENT_DELIVERY_PASSWORD,
@@ -21,6 +24,8 @@ const MINIMAL_ENV = {
 const RELEASE_POSTURE = {
   RELEASE_MESSAGING_DISABLED: 'true',
   DISPATCH_WORKER_ENABLED: 'false',
+  // D5/E: and its SMS segment ceiling.
+  SMS_MAX_SEGMENTS: '1',
 } as const;
 
 describe('validateEnv', () => {
@@ -653,6 +658,99 @@ describe('validateEnv', () => {
         expect(error).toBeInstanceOf(ConfigurationError);
         expect((error as ConfigurationError).problems).toHaveLength(3);
       }
+    });
+  });
+
+  describe('SMS_MAX_SEGMENTS (CTO decision D5/E, single-part SMS pilot)', () => {
+    const { SMS_MAX_SEGMENTS: _omit, ...POSTURE_WITHOUT_CEILING } = RELEASE_POSTURE;
+    const STAGING = {
+      ...MINIMAL_ENV,
+      ...POSTURE_WITHOUT_CEILING,
+      APP_ENV: 'staging',
+      DATABASE_DISPATCH_PASSWORD: 'a-staging-dispatch-credential',
+    } as const;
+    const PRODUCTION = {
+      ...MINIMAL_ENV,
+      ...POSTURE_WITHOUT_CEILING,
+      APP_ENV: 'production',
+      SECRETS_BACKEND: 'vault',
+      CORS_ORIGINS: 'https://console.example.com',
+      LOG_PRETTY: 'false',
+      DATABASE_SSL: 'true',
+      TRUSTED_PROXY_HOPS: '1',
+      DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
+    } as const;
+    const BASES = { staging: STAGING, production: PRODUCTION } as const;
+    const problemsOf = (raw: Record<string, unknown>): string[] => {
+      try {
+        validateEnv(raw);
+        return [];
+      } catch (error) {
+        return [...(error as ConfigurationError).problems];
+      }
+    };
+
+    it.each(['staging', 'production'] as const)(
+      'SP-9: APP_ENV=%s without SMS_MAX_SEGMENTS (unset or blank) is refused',
+      (appEnv) => {
+        const explicit = `SMS_MAX_SEGMENTS must be set explicitly when APP_ENV=${appEnv}`;
+        expect(problemsOf({ ...BASES[appEnv] })).toEqual([
+          `${explicit} (1 for the single-part SMS pilot)`,
+        ]);
+        // A blank value coerces to 0 and fails the schema range before the explicit check.
+        expect(problemsOf({ ...BASES[appEnv], SMS_MAX_SEGMENTS: '' }).length).toBeGreaterThan(0);
+        expect(problemsOf({ ...BASES[appEnv], SMS_MAX_SEGMENTS: '   ' }).length).toBeGreaterThan(0);
+      },
+    );
+
+    it.each(['0', '11', '-1', '1.5', '2.0001', 'abc', 'one', '10x'])(
+      'SP-9: SMS_MAX_SEGMENTS=%j is refused (integer 1..10 only)',
+      (value) => {
+        for (const raw of [
+          { ...MINIMAL_ENV, SMS_MAX_SEGMENTS: value },
+          { ...STAGING, SMS_MAX_SEGMENTS: value },
+          { ...PRODUCTION, SMS_MAX_SEGMENTS: value },
+        ]) {
+          const problems = problemsOf(raw);
+          expect(problems.some((p) => p.startsWith('SMS_MAX_SEGMENTS:'))).toBe(true);
+        }
+      },
+    );
+
+    it.each([
+      ['1', 1],
+      ['10', 10],
+      [' 1 ', 1],
+    ] as const)('SP-9: SMS_MAX_SEGMENTS=%j is accepted in staging and production', (value, n) => {
+      for (const raw of [
+        { ...STAGING, SMS_MAX_SEGMENTS: value },
+        { ...PRODUCTION, SMS_MAX_SEGMENTS: value },
+        { ...MINIMAL_ENV, SMS_MAX_SEGMENTS: value },
+      ]) {
+        expect(problemsOf(raw)).toEqual([]);
+        expect(validateEnv(raw).SMS_MAX_SEGMENTS).toBe(n);
+      }
+    });
+
+    it.each(['development', 'test'])(
+      'SP-9: APP_ENV=%s defaults SMS_MAX_SEGMENTS to 10',
+      (appEnv) => {
+        const env = validateEnv({
+          ...MINIMAL_ENV,
+          APP_ENV: appEnv,
+          NODE_ENV: appEnv === 'test' ? 'test' : 'development',
+        });
+        expect(env.SMS_MAX_SEGMENTS).toBe(10);
+      },
+    );
+
+    it('SP-9: the release example env states the pilot ceiling of 1', () => {
+      // deploy/release.env.example is the release operator template (pilot posture).
+      const example = readFileSync(
+        resolve(__dirname, '../../../../deploy/release.env.example'),
+        'utf8',
+      );
+      expect(example).toMatch(/^SMS_MAX_SEGMENTS=1$/m);
     });
   });
 });

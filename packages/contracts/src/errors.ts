@@ -271,6 +271,13 @@ export const ERROR_CODES = {
   SMS_DLT_TEMPLATE_MISMATCH: 'SMS_DLT_TEMPLATE_MISMATCH',
   SMS_DLT_METADATA_INVALID: 'SMS_DLT_METADATA_INVALID',
   SMS_MAX_SEGMENTS_EXCEEDED: 'SMS_MAX_SEGMENTS_EXCEEDED',
+  /**
+   * `422` (CTO decision D5/E, 29-Nov-2026): the configured server segment ceiling
+   * (`SMS_MAX_SEGMENTS`) is 1 — the single-part SMS pilot — and the rendered text needs
+   * more than one segment. Refused before any message, queue or event row, wallet
+   * reservation or idempotency key is written.
+   */
+  SMS_MULTIPART_NOT_ALLOWED: 'SMS_MULTIPART_NOT_ALLOWED',
   SMS_PAYLOAD_INVALID: 'SMS_PAYLOAD_INVALID',
   SMS_TEMPLATE_INVALID: 'SMS_TEMPLATE_INVALID',
   SMS_TEMPLATE_VARIABLE_INVALID: 'SMS_TEMPLATE_VARIABLE_INVALID',

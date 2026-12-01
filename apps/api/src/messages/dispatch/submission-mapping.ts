@@ -30,12 +30,28 @@ export type SubmissionMapping =
     }
   | { readonly ok: false; readonly reason: string };
 
+/**
+ * Injection token for the deployment's SMS segment ceiling (`SMS_MAX_SEGMENTS`, D5/E), provided
+ * from configuration by `MessagesModule`. The dispatcher takes the number, not configuration
+ * itself (settlement.architecture.spec.ts keeps `AppConfigService` out of the dispatcher).
+ */
+export const SMS_SEGMENT_CEILING = Symbol('SMS_SEGMENT_CEILING');
+
 /** The channel code of a `channels` row, or `null` when it is not one ACC dispatches. */
 export function resolveChannelCode(code: string | null | undefined): ChannelCode | null {
   return (CHANNEL_CODES as readonly string[]).includes(code ?? '') ? (code as ChannelCode) : null;
 }
 
-export function mapMessageForSubmission(channel: ChannelCode, payload: unknown): SubmissionMapping {
+/**
+ * @param serverMaxSegments The deployment's SMS segment ceiling (`SMS_MAX_SEGMENTS`, 1..10,
+ *   CTO decision D5/E). Defaults to `SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS`; a value outside
+ *   1..10 is clamped into that range so a bad argument can never raise the ceiling.
+ */
+export function mapMessageForSubmission(
+  channel: ChannelCode,
+  payload: unknown,
+  serverMaxSegments: number = SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS,
+): SubmissionMapping {
   const payloadObj =
     typeof payload === 'object' && payload !== null && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
@@ -87,12 +103,19 @@ export function mapMessageForSubmission(channel: ChannelCode, payload: unknown):
 
   // Re-check the segment ceiling the send path enforced (Gate F.2 scope F.2.2):
   // a stored text that now needs more segments than the server ceiling, or than
-  // a lower stored maxSegments, was not written by the send path and is refused.
-  const ceiling = Math.min(
-    maxSegments ?? SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS,
-    SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS,
-  );
+  // a lower stored maxSegments, was not written by the send path — or was queued
+  // before the ceiling was lowered (D5/E single-part pilot) — and is refused.
+  const serverCeiling = Number.isInteger(serverMaxSegments)
+    ? Math.min(Math.max(serverMaxSegments, 1), SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS)
+    : 1;
+  const ceiling = Math.min(maxSegments ?? serverCeiling, serverCeiling);
   const analysis = calculateSmsSegments(text);
+  if (serverCeiling === 1 && analysis.segmentCount > serverCeiling) {
+    return {
+      ok: false,
+      reason: `SMS_MULTIPART_NOT_ALLOWED: stored SMS text needs ${analysis.segmentCount} segments; this deployment dispatches single-part SMS only`,
+    };
+  }
   if (analysis.segmentCount > ceiling) {
     return invalid(
       `stored SMS text needs ${analysis.segmentCount} segments, above the ceiling of ${ceiling}`,
