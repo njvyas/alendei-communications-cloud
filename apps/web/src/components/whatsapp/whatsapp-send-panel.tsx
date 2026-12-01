@@ -1,14 +1,31 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ApiError, channelsApi, messagesApi, templatesApi, workspacesApi } from '@/lib/api-client';
+import {
+  ApiError,
+  channelsApi,
+  contactsApi,
+  messagesApi,
+  templatesApi,
+  workspacesApi,
+} from '@/lib/api-client';
 import { humanizeApiError } from '@/lib/error-mapping';
 import { toast } from '@/lib/toast';
-import { useCanSendMessages, useSession } from '@/lib/session-store';
-import { resolveActiveWorkspaceId } from '@/components/contacts/workspace-selection';
-import { approvedWhatsAppTemplates, findWhatsAppChannelId } from './whatsapp-templates';
+import { useCanReadContacts, useCanSendMessages, useSession } from '@/lib/session-store';
+import { CONTACTS_SORT, resolveActiveWorkspaceId } from '@/components/contacts/workspace-selection';
+import {
+  approvedWhatsAppTemplates,
+  extractTemplateParameters,
+  filterContactsForPicker,
+  findWhatsAppChannelId,
+  formatContactDisplayName,
+  interpolateTemplateBody,
+  resolveContactPhoneAddress,
+  validateTemplateParameters,
+} from './whatsapp-templates';
 import { NOT_AVAILABLE_IN_RELEASE, isMessagingDisabledInRelease } from '@/lib/release';
+import type { ContactResponse } from '@acc/contracts';
 
 interface WhatsAppSendPanelProps {
   onMessageDispatched: (messageId: string) => void;
@@ -20,11 +37,20 @@ export function WhatsAppSendPanel({
   activeMessageId: _activeMessageId,
 }: WhatsAppSendPanelProps) {
   const canSendMessages = useCanSendMessages();
+  const canReadContacts = useCanReadContacts();
   const selectedOrganizationId = useSession((state) => state.selectedOrganizationId);
 
   // State
   const [workspaceId, setWorkspaceId] = useState('');
   const [recipient, setRecipient] = useState('+12025550199');
+  const [contactSearchQuery, setContactSearchQuery] = useState('');
+  const [selectedContact, setSelectedContact] = useState<ContactResponse | null>(null);
+  const [isResolvingContact, setIsResolvingContact] = useState(false);
+  const [isContactDropdownOpen, setIsContactDropdownOpen] = useState(false);
+
+  const contactLookupSeqRef = useRef(0);
+  const contactLookupAbortRef = useRef<AbortController | null>(null);
+
   const [sendMode, setSendMode] = useState<'template' | 'custom'>('template');
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [templateVariables, setTemplateVariables] = useState<Record<string, string>>({});
@@ -42,11 +68,16 @@ export function WhatsAppSendPanel({
   if (organizationChanged) {
     setPrevOrganizationId(selectedOrganizationId);
     setWorkspaceId('');
+    setSelectedContact(null);
+    setContactSearchQuery('');
+    setIsContactDropdownOpen(false);
+    setIsResolvingContact(false);
     setSelectedTemplateId('');
     setTemplateVariables({});
     setErrorMessage(null);
   }
   const effectiveWorkspaceId = organizationChanged ? '' : workspaceId;
+  const effectiveSelectedContact = organizationChanged ? null : selectedContact;
   const effectiveTemplateId = organizationChanged ? '' : selectedTemplateId;
   const effectiveVariables = organizationChanged ? {} : templateVariables;
 
@@ -60,6 +91,28 @@ export function WhatsAppSendPanel({
   const workspaces = workspacesData?.data ?? [];
   const activeWorkspaceId = resolveActiveWorkspaceId(effectiveWorkspaceId, workspaces);
 
+  const activeContextRef = useRef({
+    orgId: selectedOrganizationId,
+    workspaceId: activeWorkspaceId,
+    selectedContactId: effectiveSelectedContact?.id ?? null,
+  });
+  activeContextRef.current = {
+    orgId: selectedOrganizationId,
+    workspaceId: activeWorkspaceId,
+    selectedContactId: effectiveSelectedContact?.id ?? null,
+  };
+
+  // Abort any in-flight contact identity resolution when org/workspace changes or on unmount.
+  useEffect(() => {
+    contactLookupSeqRef.current += 1;
+    contactLookupAbortRef.current?.abort();
+    contactLookupAbortRef.current = null;
+    setIsResolvingContact(false);
+    return () => {
+      contactLookupAbortRef.current?.abort();
+    };
+  }, [selectedOrganizationId, activeWorkspaceId]);
+
   // Channel catalogue (same organization-scoped query as the messages and suppressions pages)
   const { data: channelsData, isLoading: isChannelsLoading } = useQuery({
     queryKey: ['channels', 'list', selectedOrganizationId],
@@ -67,6 +120,28 @@ export function WhatsAppSendPanel({
     enabled: Boolean(selectedOrganizationId),
   });
   const whatsappChannelId = findWhatsAppChannelId(channelsData?.data ?? []);
+
+  // Contacts of the active workspace for contact picker (Task A.1 / F1)
+  const {
+    data: contactsData,
+    isLoading: isContactsLoading,
+    isError: isContactsError,
+    error: contactsError,
+    refetch: refetchContacts,
+  } = useQuery({
+    queryKey: [
+      'contacts',
+      'list',
+      selectedOrganizationId,
+      activeWorkspaceId,
+      { limit: 50, sort: CONTACTS_SORT },
+    ],
+    queryFn: ({ signal }) =>
+      contactsApi.list(activeWorkspaceId, { limit: 50, sort: CONTACTS_SORT }, signal),
+    enabled: Boolean(selectedOrganizationId && activeWorkspaceId && canReadContacts),
+  });
+  const workspaceContacts = contactsData?.data ?? [];
+  const filteredContacts = filterContactsForPicker(workspaceContacts, contactSearchQuery);
 
   // Approved WhatsApp templates only (QAF-018, #28); requested once the channel is known
   const { data: templatesData, isLoading: isTemplatesLoading } = useQuery({
@@ -87,10 +162,19 @@ export function WhatsAppSendPanel({
   const approvedTemplates = approvedWhatsAppTemplates(templatesData?.data ?? [], whatsappChannelId);
   const activeTemplate =
     approvedTemplates.find((t) => t.id === effectiveTemplateId) ?? approvedTemplates[0];
+
   // Template-mode states, in order: loading → channel unavailable → none approved → selector.
   const isLoadingTemplates = isChannelsLoading || isTemplatesLoading;
   const isWhatsAppChannelMissing =
     Boolean(selectedOrganizationId) && !isChannelsLoading && !whatsappChannelId;
+
+  // Task A.2: Dynamic parameter extraction and live interpolation
+  const templateParameters = activeTemplate
+    ? extractTemplateParameters(activeTemplate.body, activeTemplate.variables)
+    : [];
+  const interpolatedPreviewText = activeTemplate
+    ? interpolateTemplateBody(activeTemplate.body, effectiveVariables)
+    : '';
 
   const handleTemplateChange = (tplId: string) => {
     setSelectedTemplateId(tplId);
@@ -99,6 +183,69 @@ export function WhatsAppSendPanel({
 
   const handleVariableChange = (variableName: string, value: string) => {
     setTemplateVariables((prev) => ({ ...prev, [variableName]: value }));
+  };
+
+  const handleSelectContact = async (contact: ContactResponse) => {
+    contactLookupAbortRef.current?.abort();
+    const controller = new AbortController();
+    contactLookupAbortRef.current = controller;
+
+    const lookupSeq = ++contactLookupSeqRef.current;
+    const requestOrgId = selectedOrganizationId;
+    const requestWorkspaceId = activeWorkspaceId;
+
+    setSelectedContact(contact);
+    activeContextRef.current = {
+      orgId: requestOrgId,
+      workspaceId: requestWorkspaceId,
+      selectedContactId: contact.id,
+    };
+    setIsContactDropdownOpen(false);
+    setIsResolvingContact(true);
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      lookupSeq !== contactLookupSeqRef.current ||
+      activeContextRef.current.orgId !== requestOrgId ||
+      activeContextRef.current.workspaceId !== requestWorkspaceId ||
+      activeContextRef.current.selectedContactId !== contact.id;
+
+    try {
+      const res = await contactsApi.listIdentities(contact.id, controller.signal);
+      if (isStale()) return;
+
+      const phone = resolveContactPhoneAddress(res.data ?? [], whatsappChannelId);
+      if (phone) {
+        setRecipient(phone);
+        toast.success(
+          'Contact Selected',
+          `Populated ${phone} for ${formatContactDisplayName(contact)}`,
+        );
+      } else {
+        toast.error(
+          'No Phone Identity',
+          'Selected contact does not have an active phone address registered.',
+        );
+      }
+    } catch {
+      if (isStale()) return;
+      toast.error(
+        'Identity Lookup Error',
+        'Failed to retrieve identities for the selected contact.',
+      );
+    } finally {
+      if (lookupSeq === contactLookupSeqRef.current) {
+        setIsResolvingContact(false);
+      }
+    }
+  };
+
+  const handleClearContact = () => {
+    contactLookupSeqRef.current += 1;
+    contactLookupAbortRef.current?.abort();
+    contactLookupAbortRef.current = null;
+    setIsResolvingContact(false);
+    setSelectedContact(null);
   };
 
   const handleRegenerateKey = () => {
@@ -119,7 +266,7 @@ export function WhatsAppSendPanel({
       return;
     }
 
-    if (!/^\+[1-9]\d{1,14}$/.test(trimmedRecipient)) {
+    if (!/^\+[1-9]\d{6,14}$/.test(trimmedRecipient)) {
       setErrorMessage(
         'Recipient phone number must be in valid E.164 international format (e.g. +12025550199).',
       );
@@ -134,6 +281,16 @@ export function WhatsAppSendPanel({
         setErrorMessage('An approved template is required for template dispatch.');
         return;
       }
+
+      // Task A.2: Required parameter validation
+      const validation = validateTemplateParameters(templateParameters, effectiveVariables);
+      if (!validation.valid) {
+        setErrorMessage(
+          `Please provide values for required template parameters: {{${validation.missing.join('}}, {{')}}}.`,
+        );
+        return;
+      }
+
       targetTemplateId = activeTemplate.id;
       payload = {
         templateId: activeTemplate.id,
@@ -141,8 +298,13 @@ export function WhatsAppSendPanel({
         variables: effectiveVariables,
       };
     } else {
+      const trimmedCustom = customText.trim();
+      if (!trimmedCustom) {
+        setErrorMessage('Custom text content cannot be empty.');
+        return;
+      }
       payload = {
-        text: customText.trim(),
+        text: trimmedCustom,
       };
     }
 
@@ -220,7 +382,14 @@ export function WhatsAppSendPanel({
             <select
               id="send-workspace"
               value={activeWorkspaceId}
-              onChange={(e) => setWorkspaceId(e.target.value)}
+              onChange={(e) => {
+                contactLookupSeqRef.current += 1;
+                contactLookupAbortRef.current?.abort();
+                contactLookupAbortRef.current = null;
+                setIsResolvingContact(false);
+                setWorkspaceId(e.target.value);
+                setSelectedContact(null);
+              }}
               disabled={isWorkspacesLoading || isSubmitting}
               className="mt-1 w-full rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 text-xs text-[var(--color-ink)]"
             >
@@ -232,24 +401,144 @@ export function WhatsAppSendPanel({
             </select>
           </div>
 
-          {/* Recipient */}
-          <div>
-            <label
-              htmlFor="send-recipient"
-              className="block text-xs font-medium text-[var(--color-ink-muted)]"
-            >
-              Recipient Phone Number (E.164)
-            </label>
-            <input
-              id="send-recipient"
-              type="tel"
-              value={recipient}
-              onChange={(e) => setRecipient(e.target.value)}
-              disabled={isSubmitting}
-              placeholder="+12025550199"
-              className="mt-1 w-full rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 text-xs text-[var(--color-ink)] font-mono"
-              required
-            />
+          {/* Recipient and Searchable Contact Picker (Task A.1) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor="send-recipient"
+                className="block text-xs font-medium text-[var(--color-ink-muted)]"
+              >
+                Recipient Phone Number (E.164)
+              </label>
+              {effectiveSelectedContact && (
+                <button
+                  type="button"
+                  onClick={handleClearContact}
+                  className="text-[11px] text-emerald-400 hover:underline"
+                >
+                  Clear Selected Contact
+                </button>
+              )}
+            </div>
+
+            {effectiveSelectedContact && (
+              <div
+                className="flex items-center justify-between rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-400"
+                data-testid="selected-contact-badge"
+              >
+                <span>
+                  Linked to contact:{' '}
+                  <strong>{formatContactDisplayName(effectiveSelectedContact)}</strong> (
+                  {effectiveSelectedContact.id.slice(0, 8)}…)
+                </span>
+                {isResolvingContact && (
+                  <span className="text-[10px] text-emerald-300">Resolving address…</span>
+                )}
+              </div>
+            )}
+
+            <div className="relative">
+              <input
+                id="send-recipient"
+                type="tel"
+                value={recipient}
+                onChange={(e) => setRecipient(e.target.value)}
+                disabled={isSubmitting}
+                placeholder="+12025550199"
+                className="w-full rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 font-mono text-xs text-[var(--color-ink)]"
+                required
+              />
+            </div>
+
+            {/* Contact Quick Picker */}
+            <div className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--color-ink-muted)]">
+                  Pick from Workspace Contacts
+                </span>
+                {canReadContacts ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsContactDropdownOpen(!isContactDropdownOpen)}
+                    disabled={!activeWorkspaceId || isContactsLoading}
+                    className="text-[11px] text-emerald-400 hover:underline disabled:opacity-50"
+                  >
+                    {isContactDropdownOpen ? 'Hide Contacts' : 'Search Contacts…'}
+                  </button>
+                ) : (
+                  <span
+                    className="text-[11px] text-[var(--color-ink-muted)]"
+                    data-testid="contacts-permission-notice"
+                  >
+                    Requires contacts.read permission
+                  </span>
+                )}
+              </div>
+
+              {canReadContacts && isContactDropdownOpen && (
+                <div className="mt-2 space-y-2 border-t border-[var(--color-border-subtle)] pt-2">
+                  <input
+                    type="text"
+                    id="contact-search-input"
+                    aria-label="Search contacts by name or ID"
+                    value={contactSearchQuery}
+                    onChange={(e) => setContactSearchQuery(e.target.value)}
+                    placeholder="Search contacts by name or ID…"
+                    className="w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-ink)]"
+                  />
+                  <div className="max-h-36 overflow-y-auto space-y-1">
+                    {isContactsLoading ? (
+                      <p
+                        className="p-2 text-center text-xs text-[var(--color-ink-muted)]"
+                        role="status"
+                      >
+                        Loading workspace contacts…
+                      </p>
+                    ) : isContactsError ? (
+                      <div
+                        role="alert"
+                        data-testid="contacts-fetch-error"
+                        className="rounded border border-rose-500/30 bg-rose-500/10 p-2 text-xs text-rose-400 flex items-center justify-between gap-2"
+                      >
+                        <span>
+                          {
+                            humanizeApiError(contactsError, 'Failed to load workspace contacts')
+                              .message
+                          }
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void refetchContacts()}
+                          className="shrink-0 font-medium underline hover:text-rose-300"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : filteredContacts.length === 0 ? (
+                      <p className="p-2 text-center text-xs text-[var(--color-ink-muted)]">
+                        {contactSearchQuery ? 'No matching contacts.' : 'No contacts in workspace.'}
+                      </p>
+                    ) : (
+                      filteredContacts.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => handleSelectContact(c)}
+                          className="w-full text-left rounded px-2 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface)] flex justify-between items-center transition-colors"
+                        >
+                          <span className="font-medium truncate">
+                            {formatContactDisplayName(c)}
+                          </span>
+                          <span className="font-mono text-[10px] text-[var(--color-ink-muted)] shrink-0 ml-2">
+                            {c.id.slice(0, 8)}…
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Mode Switcher */}
@@ -278,9 +567,9 @@ export function WhatsAppSendPanel({
             </button>
           </div>
 
-          {/* Template mode */}
+          {/* Template mode (Task A.2) */}
           {sendMode === 'template' && (
-            <div className="space-y-3">
+            <div className="space-y-4">
               <div>
                 <label
                   htmlFor="send-template"
@@ -328,42 +617,72 @@ export function WhatsAppSendPanel({
               </div>
 
               {activeTemplate && (
-                <div className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-3">
-                  <p className="text-[11px] font-medium text-[var(--color-ink-muted)]">
-                    Template Body:
-                  </p>
-                  <p className="mt-1 font-mono text-xs text-[var(--color-ink)]">
-                    {activeTemplate.body}
-                  </p>
-
-                  {activeTemplate.variables && activeTemplate.variables.length > 0 && (
-                    <div className="mt-3 space-y-2 border-t border-[var(--color-border-subtle)] pt-2">
-                      <p className="text-[11px] font-medium text-[var(--color-ink-muted)]">
-                        Template Parameters:
+                <div className="space-y-3">
+                  {/* Dynamic Template Parameters Form */}
+                  <div className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-3.5">
+                    <div className="flex items-center justify-between">
+                      <p className="text-[11px] font-semibold text-[var(--color-ink)]">
+                        Template Parameters ({templateParameters.length})
                       </p>
-                      <div className="grid grid-cols-2 gap-2">
-                        {activeTemplate.variables.map((v) => (
-                          <div key={v}>
+                      {templateParameters.length === 0 && (
+                        <span className="text-[10px] text-[var(--color-ink-muted)]">
+                          Static template (no parameters required)
+                        </span>
+                      )}
+                    </div>
+
+                    {templateParameters.length > 0 && (
+                      <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        {templateParameters.map((p) => (
+                          <div key={p}>
                             <label
-                              htmlFor={`var-${v}`}
-                              className="block text-[10px] text-[var(--color-ink-muted)]"
+                              htmlFor={`var-${p}`}
+                              className="block text-[10px] font-medium text-[var(--color-ink-muted)]"
                             >
-                              {`{{${v}}}`}
+                              Parameter <code className="font-mono">{`{{${p}}}`}</code>{' '}
+                              <span className="text-rose-400">*</span>
                             </label>
                             <input
-                              id={`var-${v}`}
+                              id={`var-${p}`}
                               type="text"
-                              value={effectiveVariables[v] ?? ''}
-                              onChange={(e) => handleVariableChange(v, e.target.value)}
+                              value={effectiveVariables[p] ?? ''}
+                              onChange={(e) => handleVariableChange(p, e.target.value)}
                               disabled={isSubmitting}
-                              placeholder={`Value for ${v}`}
-                              className="mt-0.5 w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-ink)]"
+                              placeholder={`Value for {{${p}}}`}
+                              className="mt-1 w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs text-[var(--color-ink)]"
+                              required
                             />
                           </div>
                         ))}
                       </div>
+                    )}
+                  </div>
+
+                  {/* Task A.2: Real-Time Live Message Preview Card & Character Counter */}
+                  <div className="rounded-lg border border-emerald-500/20 bg-emerald-950/20 p-4">
+                    <div className="flex items-center justify-between pb-2 border-b border-emerald-500/20">
+                      <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
+                        <span className="size-2 rounded-full bg-emerald-400" />
+                        Live Message Preview
+                      </span>
+                      <span className="font-mono text-[10px] text-emerald-300">
+                        {interpolatedPreviewText.length} chars (Max recommended: 1024)
+                      </span>
                     </div>
-                  )}
+
+                    {/* WhatsApp Bubble Preview */}
+                    <div className="mt-3 flex justify-start">
+                      <div className="max-w-[85%] rounded-lg rounded-tl-none border border-emerald-500/30 bg-[var(--color-surface-raised)] p-3 text-xs text-[var(--color-ink)] shadow-xs">
+                        <p className="whitespace-pre-wrap leading-relaxed font-sans">
+                          {interpolatedPreviewText || activeTemplate.body}
+                        </p>
+                        <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-[var(--color-ink-muted)]">
+                          <span>12:00 PM</span>
+                          <span className="text-sky-400 font-bold">✓✓</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -372,12 +691,17 @@ export function WhatsAppSendPanel({
           {/* Custom text mode */}
           {sendMode === 'custom' && (
             <div>
-              <label
-                htmlFor="send-custom-text"
-                className="block text-xs font-medium text-[var(--color-ink-muted)]"
-              >
-                Custom Message Text
-              </label>
+              <div className="flex justify-between items-center">
+                <label
+                  htmlFor="send-custom-text"
+                  className="block text-xs font-medium text-[var(--color-ink-muted)]"
+                >
+                  Custom Message Text
+                </label>
+                <span className="font-mono text-[10px] text-[var(--color-ink-muted)]">
+                  {customText.length} chars
+                </span>
+              </div>
               <textarea
                 id="send-custom-text"
                 value={customText}
