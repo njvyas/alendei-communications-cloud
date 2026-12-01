@@ -84,7 +84,7 @@ test.describe('Phase 3.5 — WhatsApp Management Console (Gate E.5)', () => {
 
     // 5. Simulate approval transitions: draft -> pending -> approved
     const row = table.locator('tr', { hasText: templateName });
-    await row.getByRole('button', { name: 'Simulate Approval' }).click();
+    await row.getByRole('button', { name: 'Approval', exact: true }).click();
 
     await expect(page.getByRole('heading', { name: 'Simulate Template Approval' })).toBeVisible();
     await page.locator('#target-status').selectOption('pending');
@@ -96,7 +96,7 @@ test.describe('Phase 3.5 — WhatsApp Management Console (Gate E.5)', () => {
     });
 
     // Now transition from pending -> approved
-    await row.getByRole('button', { name: 'Simulate Approval' }).click();
+    await row.getByRole('button', { name: 'Approval', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Simulate Template Approval' })).toBeVisible();
     await page.locator('#target-status').selectOption('approved');
     await page.getByRole('dialog').getByRole('button', { name: 'Apply State Change' }).click();
@@ -137,7 +137,7 @@ test.describe('Phase 3.5 — WhatsApp Management Console (Gate E.5)', () => {
     await expect(contactRow).toBeVisible({ timeout: 5000 });
 
     // 3. Open consent dialog
-    await contactRow.getByRole('button', { name: 'Manage Consent' }).click();
+    await contactRow.getByRole('button', { name: 'Consent', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Record Consent Event' })).toBeVisible();
 
     // 4. Record consent event
@@ -148,39 +148,89 @@ test.describe('Phase 3.5 — WhatsApp Management Console (Gate E.5)', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // E2E-WA-05: WhatsApp Send-Test Console and settlement monitoring
+  // E2E-WA-05: WhatsApp Send-Test Console under Release 1 G-1 / G-2 lock
   // ---------------------------------------------------------------------------
-  test('E2E-WA-05: Dispatch WhatsApp message and inspect settlement timeline', async ({ page }) => {
+  test('E2E-WA-05: Enforces G-1/G-2 messaging lock on console and POST /api/v1/messages', async ({
+    page,
+  }) => {
+    const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:3001/api/v1';
+    const dispatchedRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/messages')) {
+        dispatchedRequests.push(req.url());
+      }
+    });
+
     await loginAsPersona(page, TEST_CREDENTIALS.a1Admin.email, TEST_CREDENTIALS.a1Admin.password);
 
     await page.getByRole('link', { name: 'WhatsApp' }).click();
     await page.waitForURL((url) => url.pathname.startsWith('/whatsapp'));
     await expect(page.getByRole('heading', { name: 'WhatsApp Management Console' })).toBeVisible();
 
-    // Verify form elements
-    await expect(page.getByRole('button', { name: 'Send WhatsApp Message' })).toBeVisible();
+    // Verify composer controls and template/contact pickers render cleanly
     await expect(page.getByText('Idempotency Key:')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Search Contacts…' })).toBeVisible();
+    await expect(page.locator('#send-template')).toBeVisible({ timeout: 5000 });
 
-    // Switch to Custom Payload / Text for deterministic send
+    // G-2 UI lock: send action remains disabled with the release-unavailable explanation
+    const sendBtn = page.getByTestId('send-message-btn');
+    await expect(sendBtn).toBeVisible();
+    await expect(sendBtn).toBeDisabled();
+    await expect(sendBtn).toHaveText('Not available in this release');
+    await expect(sendBtn).toHaveAttribute('title', 'Not available in this release');
+
+    // Switch to Custom Payload / Text and confirm send remains disabled with no dispatch card
     await page.getByRole('button', { name: 'Custom Payload / Text' }).click();
     await page.locator('#send-recipient').fill('+12025550199');
+    await expect(sendBtn).toBeDisabled();
+    await expect(page.getByTestId('attempt-history-card')).toHaveCount(0);
+    expect(dispatchedRequests).toEqual([]);
 
-    // Trigger dispatch
-    await page.getByTestId('send-message-btn').click();
+    // G-1 API lock: POST /api/v1/messages returns 409 MESSAGING_NOT_AVAILABLE and writes nothing
+    const loginRes = await page.request.post(`${apiBase}/auth/login`, {
+      data: {
+        email: TEST_CREDENTIALS.a1Admin.email,
+        password: TEST_CREDENTIALS.a1Admin.password,
+      },
+    });
+    expect(loginRes.status()).toBe(200);
+    const loginBody = (await loginRes.json()) as { data: { accessToken: string } };
+    const token = loginBody.data.accessToken;
 
-    // Verify settlement monitor appears with Message ID
-    const monitor = page.getByTestId('attempt-history-card');
-    await expect(monitor).toBeVisible({ timeout: 5000 });
-    await expect(monitor.getByTestId('message-status-badge')).toBeVisible();
-    await expect(monitor.getByTestId('attempts-table')).toBeVisible();
+    const meRes = await page.request.get(`${apiBase}/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(meRes.status()).toBe(200);
+    const meBody = (await meRes.json()) as { data: { authorizedOrganizationIds: string[] } };
+    const orgId = meBody.data.authorizedOrganizationIds[0]!;
 
-    // B1: the API's dispatch loop settles the message with nothing else driving
-    // it; the monitor's bounded polling shows the final state and the attempt.
-    await expect(monitor.getByTestId('message-status-badge')).toHaveText(
-      /^(PROVIDER_ACCEPTED|FAILED|OUTCOME_UNKNOWN)$/,
-      { timeout: 15_000 },
-    );
-    await expect(monitor.locator('[data-testid^="attempt-row-"]').first()).toBeVisible();
+    const workspacesRes = await page.request.get(`${apiBase}/workspaces?limit=50`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Acc-Organization': orgId },
+    });
+    expect(workspacesRes.status()).toBe(200);
+    const workspacesBody = (await workspacesRes.json()) as { data: Array<{ id: string }> };
+    const workspaceId = workspacesBody.data[0]!.id;
+
+    const sendRes = await page.request.post(`${apiBase}/messages`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Acc-Organization': orgId },
+      data: {
+        workspaceId,
+        channel: 'whatsapp',
+        recipient: '+12025550199',
+        idempotencyKey: crypto.randomUUID(),
+        content: { type: 'text', text: 'G-1 lock verification' },
+      },
+    });
+    expect(sendRes.status()).toBe(409);
+    const sendBody = (await sendRes.json()) as { error?: { code?: string } };
+    expect(sendBody.error?.code).toBe('MESSAGING_NOT_AVAILABLE');
+
+    const messagesRes = await page.request.get(`${apiBase}/messages?limit=10`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Acc-Organization': orgId },
+    });
+    expect(messagesRes.status()).toBe(200);
+    const messagesBody = (await messagesRes.json()) as { data: unknown[] };
+    expect(messagesBody.data).toEqual([]);
   });
 
   // ---------------------------------------------------------------------------
