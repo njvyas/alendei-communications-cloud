@@ -431,4 +431,37 @@ describe('SMS Segmentation and DLT Validation (Phase 4.1 Gate F.1)', () => {
       expect(validateSmsPayloadShape([]).valid).toBe(false);
     });
   });
+
+  describe('single-part pilot boundaries (CTO decision D5/E)', () => {
+    it('SP-1/SP-2 (unit): GSM-7 160 characters is 1 segment, 161 is 2', () => {
+      expect(calculateSmsSegments('a'.repeat(160)).segmentCount).toBe(1);
+      expect(calculateSmsSegments('a'.repeat(161)).segmentCount).toBe(2);
+    });
+
+    it('SP-3 (unit): UCS-2 70 characters is 1 segment, 71 is 2', () => {
+      expect(calculateSmsSegments('я'.repeat(70))).toMatchObject({
+        encoding: 'UCS-2',
+        segmentCount: 1,
+      });
+      expect(calculateSmsSegments('я'.repeat(71))).toMatchObject({
+        encoding: 'UCS-2',
+        segmentCount: 2,
+      });
+    });
+
+    it('SP-4 (unit): every GSM-7 extension character counts 2 septets at the 160 boundary', () => {
+      const extension = ['\f', '^', '{', '}', '\\', '[', '~', ']', '|', '€'];
+      for (const ch of extension) {
+        // 79 extension characters (158 septets) + 2 basic = 160: one segment.
+        const fits = ch.repeat(79) + 'ab';
+        expect([ch, calculateSmsSegments(fits).totalUnits]).toEqual([ch, 160]);
+        expect([ch, calculateSmsSegments(fits).segmentCount]).toEqual([ch, 1]);
+        // 80 extension characters (160 septets) + 1 basic = 161: two segments.
+        const over = ch.repeat(80) + 'a';
+        expect([ch, calculateSmsSegments(over).segmentCount]).toEqual([ch, 2]);
+      }
+      // Only 81 characters, but 161 septets: multipart.
+      expect(calculateSmsSegments('€'.repeat(80) + 'a').characterCount).toBe(81);
+    });
+  });
 });

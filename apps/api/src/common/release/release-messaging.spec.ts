@@ -217,6 +217,8 @@ describe('Release 1 G-1: configuration', () => {
     ...MINIMAL_ENV,
     APP_ENV: 'staging',
     DATABASE_DISPATCH_PASSWORD: 'a-staging-dispatch-credential',
+    // D5/E: a release host states its SMS segment ceiling explicitly.
+    SMS_MAX_SEGMENTS: '1',
   };
   const PRODUCTION_BASE = {
     ...MINIMAL_ENV,
@@ -227,6 +229,7 @@ describe('Release 1 G-1: configuration', () => {
     DATABASE_SSL: 'true',
     TRUSTED_PROXY_HOPS: '1',
     DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
+    SMS_MAX_SEGMENTS: '1',
   };
   const problemsOf = (raw: Record<string, unknown>): string[] => {
     try {

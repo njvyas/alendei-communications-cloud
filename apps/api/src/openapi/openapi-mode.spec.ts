@@ -64,6 +64,8 @@ describe('OpenAPI exposure mode', () => {
       // Release 1 (Gemini F-04): production states its messaging posture explicitly.
       RELEASE_MESSAGING_DISABLED: 'true',
       DISPATCH_WORKER_ENABLED: 'false',
+      // D5/E: and its SMS segment ceiling.
+      SMS_MAX_SEGMENTS: '1',
     };
     const env = validateEnv(production);
     expect(env.OPENAPI_UI_ENABLED).toBe(true);

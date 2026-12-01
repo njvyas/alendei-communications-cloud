@@ -249,3 +249,57 @@ describe('mapMessageForSubmission — SMS encoding, segments and the ceiling (Ga
     expect(!mapped.ok && mapped.reason).toMatch(/above the ceiling of 10$/);
   });
 });
+
+describe('mapMessageForSubmission — configured SMS segment ceiling (CTO decision D5/E)', () => {
+  const sms = (text: string, ceiling?: number, extra: Record<string, unknown> = {}) =>
+    mapMessageForSubmission('sms', { text, dlt: DLT, ...extra }, ceiling);
+  const multipart = (n: number) =>
+    `SMS_MULTIPART_NOT_ALLOWED: stored SMS text needs ${n} segments; this deployment dispatches single-part SMS only`;
+
+  it('SP-8 (unit): ceiling 1 refuses a stored multipart text, fail closed', () => {
+    expect(sms('a'.repeat(161), 1)).toEqual({ ok: false, reason: multipart(2) });
+    expect(sms('я'.repeat(71), 1)).toEqual({ ok: false, reason: multipart(2) });
+    // A stored maxSegments cannot raise the configured ceiling.
+    expect(sms('a'.repeat(161), 1, { maxSegments: 10 })).toEqual({
+      ok: false,
+      reason: multipart(2),
+    });
+  });
+
+  it('SP-1/SP-3/SP-4 (unit): ceiling 1 accepts single-part text at each encoding boundary', () => {
+    const gsm = sms('a'.repeat(160), 1);
+    expect(gsm.ok && gsm.sms).toMatchObject({ encoding: 'GSM-7', segments: 1 });
+    const ucs2 = sms('я'.repeat(70), 1);
+    expect(ucs2.ok && ucs2.sms).toMatchObject({ encoding: 'UCS-2', segments: 1 });
+    // 80 extension characters = 160 septets: one segment; 81 = 162: refused.
+    const ext = sms('€'.repeat(80), 1);
+    expect(ext.ok && ext.sms).toMatchObject({ encoding: 'GSM-7', segments: 1 });
+    expect(sms('€'.repeat(80) + 'a', 1)).toEqual({ ok: false, reason: multipart(2) });
+  });
+
+  it('ceiling 10 (and the default) leaves the existing behaviour unchanged', () => {
+    for (const ceiling of [undefined, 10]) {
+      const two = sms('a'.repeat(161), ceiling);
+      expect(two.ok && two.sms).toMatchObject({ segments: 2 });
+      expect(sms('a'.repeat(153 * 10 + 1), ceiling)).toEqual({
+        ok: false,
+        reason: 'SMS_PAYLOAD_INVALID: stored SMS text needs 11 segments, above the ceiling of 10',
+      });
+    }
+  });
+
+  it('an intermediate ceiling refuses above it with the existing reason', () => {
+    expect(sms('a'.repeat(306), 2).ok).toBe(true);
+    expect(sms('a'.repeat(307), 2)).toEqual({
+      ok: false,
+      reason: 'SMS_PAYLOAD_INVALID: stored SMS text needs 3 segments, above the ceiling of 2',
+    });
+  });
+
+  it('an out-of-range or non-integer ceiling argument never raises the limit', () => {
+    expect(sms('a'.repeat(153 * 10 + 1), 50).ok).toBe(false);
+    expect(sms('a'.repeat(161), 0)).toEqual({ ok: false, reason: multipart(2) });
+    expect(sms('a'.repeat(161), Number.NaN)).toEqual({ ok: false, reason: multipart(2) });
+    expect(sms('a'.repeat(161), 1.5)).toEqual({ ok: false, reason: multipart(2) });
+  });
+});

@@ -47,3 +47,8 @@ process.env.DISPATCH_WORKER_ENABLED = 'false';
 // (`billing-enforcement.env.ts`), so a developer's `.env` cannot change what the
 // send-path suites assert.
 process.env.BILLING_ENFORCEMENT_ENABLED = 'false';
+
+// The SMS segment ceiling (CTO decision D5/E) is the development default of 10 unless a suite
+// lowers it (`sms-single-part.env.ts`), so a developer's `.env` cannot change what the SMS
+// send-path suites assert.
+process.env.SMS_MAX_SEGMENTS = '10';

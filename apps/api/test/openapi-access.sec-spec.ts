@@ -149,9 +149,14 @@ const envFor = (appEnv: string, enabled: boolean): Record<string, string> => ({
   // Staging and production name a dispatch credential (B3): the host's own when it
   // has one (CI), otherwise the development password, the only one a local
   // cluster's acc_dispatch accepts — and which validation then refuses.
-  // Release 1 (Gemini F-04): a release host states its messaging posture explicitly.
+  // Release 1 (Gemini F-04): a release host states its messaging posture explicitly,
+  // and (D5/E) its SMS segment ceiling.
   ...(appEnv === 'staging' || appEnv === 'production'
-    ? { DATABASE_DISPATCH_PASSWORD: HOST_DISPATCH_PASSWORD, RELEASE_MESSAGING_DISABLED: 'true' }
+    ? {
+        DATABASE_DISPATCH_PASSWORD: HOST_DISPATCH_PASSWORD,
+        RELEASE_MESSAGING_DISABLED: 'true',
+        SMS_MAX_SEGMENTS: '1',
+      }
     : {}),
   // Production states every hardening requirement a test host can meet.
   ...(appEnv === 'production'

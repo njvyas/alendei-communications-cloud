@@ -1,4 +1,4 @@
-import { SMS_TEMPLATE_CONSTRAINTS } from '@acc/contracts';
+import { SMS_CONSTRAINTS, SMS_TEMPLATE_CONSTRAINTS } from '@acc/contracts';
 import { z } from 'zod';
 
 /**
@@ -292,6 +292,17 @@ export const envSchema = z.object({
   SMS_TEMPLATE_VARIABLE_MAX_LENGTH: positiveInt
     .max(SMS_TEMPLATE_CONSTRAINTS.VARIABLE_MAX_LENGTH_CEILING)
     .default(SMS_TEMPLATE_CONSTRAINTS.DEFAULT_VARIABLE_MAX_LENGTH),
+  /**
+   * Server SMS segment ceiling (CTO decision D5/E, 29-Nov-2026): 1..10. A client
+   * `payload.maxSegments` can only lower it. `1` is the single-part pilot posture: a
+   * multipart text is refused at submission with 422 `SMS_MULTIPART_NOT_ALLOWED`
+   * before anything is written or reserved, and a queued multipart message fails
+   * closed at dispatch. Default 10 for development and tests only; staging and
+   * production must set it explicitly (checked against the raw value in `validateEnv`).
+   */
+  SMS_MAX_SEGMENTS: positiveInt
+    .max(SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS)
+    .default(SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS),
 
   // --- Observability -------------------------------------------------------
   OTEL_ENABLED: booleanFromEnv.default(false),
@@ -593,6 +604,16 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     problems.push(
       'RELEASE_MESSAGING_DISABLED=false is refused when APP_ENV=production: Release 1 ships ' +
         'without outbound sending, and enabling it needs a reviewed change and a separate go/no-go',
+    );
+  }
+  // D5/E: a release host must state its SMS segment ceiling rather than inherit 10.
+  if (
+    (parsed.data.APP_ENV === 'staging' || parsed.data.APP_ENV === 'production') &&
+    (raw.SMS_MAX_SEGMENTS === undefined || String(raw.SMS_MAX_SEGMENTS).trim() === '')
+  ) {
+    problems.push(
+      `SMS_MAX_SEGMENTS must be set explicitly when APP_ENV=${parsed.data.APP_ENV} ` +
+        '(1 for the single-part SMS pilot)',
     );
   }
   if (

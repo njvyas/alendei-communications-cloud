@@ -1,7 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   ERROR_CODES,
-  SMS_CONSTRAINTS,
   calculateSmsSegments,
   isDispatchableChannel,
   renderTemplate,
@@ -471,9 +470,11 @@ export class MessageSubmissionCore {
         }
       }
 
-      // Server-enforced segment ceiling: a client value can only lower the limit.
+      // Server-enforced segment ceiling: the deployment's SMS_MAX_SEGMENTS (1..10, CTO
+      // decision D5/E); a client value can only lower the limit.
+      const serverMaxSegments = this.config.sms.maxSegments;
       const clientMaxRaw = request.payload.maxSegments;
-      let maxSegments: number = SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS;
+      let maxSegments: number = serverMaxSegments;
       if (clientMaxRaw !== undefined) {
         if (
           typeof clientMaxRaw !== 'number' ||
@@ -482,10 +483,28 @@ export class MessageSubmissionCore {
         ) {
           throw smsPayloadInvalid('SMS payload.maxSegments must be a positive integer');
         }
-        maxSegments = Math.min(clientMaxRaw, SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS);
+        maxSegments = Math.min(clientMaxRaw, serverMaxSegments);
       }
 
+      // Decided on the rendered text, before the message, queue and event rows (steps 8-10)
+      // and the reservation (step 11). A first-send contact written in step 4 and the
+      // idempotency claim are in the caller's transaction, which this refusal rolls back.
       const analysis = calculateSmsSegments(renderedText, { maxSegments });
+      // Single-part pilot (D5/E): with a server ceiling of 1, multipart is refused explicitly.
+      if (serverMaxSegments === 1 && analysis.segmentCount > serverMaxSegments) {
+        throw new AppException({
+          status: HttpStatus.UNPROCESSABLE_ENTITY,
+          code: ERROR_CODES.SMS_MULTIPART_NOT_ALLOWED,
+          message: `SMS message length requires ${analysis.segmentCount} segments; this deployment accepts single-part SMS only`,
+          logContext: {
+            segmentCount: analysis.segmentCount,
+            maxSegments: serverMaxSegments,
+            encoding: analysis.encoding,
+            characterCount: analysis.characterCount,
+            totalUnits: analysis.totalUnits,
+          },
+        });
+      }
       if (analysis.segmentCount > maxSegments) {
         throw new AppException({
           status: HttpStatus.UNPROCESSABLE_ENTITY,
