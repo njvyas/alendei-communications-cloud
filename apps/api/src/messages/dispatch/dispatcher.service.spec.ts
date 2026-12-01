@@ -35,6 +35,7 @@ function makeService(failure: unknown) {
     pool as unknown as Pool,
     {} as ProviderStateStore,
     {} as ProviderSubmissionExecutor,
+    10,
   );
   const logged = jest
     .spyOn((service as unknown as { logger: { error: (m: unknown) => void } }).logger, 'error')
@@ -160,6 +161,13 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
     options?: {
       admitted?: boolean;
       orgStatuses?: ('active' | 'suspended' | 'closed')[] | 'active' | 'suspended' | 'closed';
+      /** The injected `SMS_SEGMENT_CEILING` (default 10, the development value). */
+      smsMaxSegments?: number;
+      /** The claimed message's channel and stored payload (default WhatsApp `hello`). */
+      channelCode?: string;
+      payload?: Record<string, unknown>;
+      /** `messages.billing_enforced` of the claimed message (default false). */
+      billingEnforced?: boolean;
     },
   ) {
     const orgStatusQueue = Array.isArray(options?.orgStatuses)
@@ -210,6 +218,18 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
         if (sql.includes('SELECT status, current_attempt_id FROM messages')) {
           return { rows: [{ status: 'queued', current_attempt_id: null }], rowCount: 1 };
         }
+        if (sql.includes('SELECT status, current_attempt_id, billing_enforced FROM messages')) {
+          return {
+            rows: [
+              {
+                status: 'queued',
+                current_attempt_id: null,
+                billing_enforced: options?.billingEnforced ?? false,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
         if (sql.includes('FROM organizations')) {
           const status =
             orgStatusQueue.length > 1 ? orgStatusQueue.shift()! : (orgStatusQueue[0] ?? 'active');
@@ -223,10 +243,10 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
                 org_id: claim.orgId,
                 channel_id: 'chan-1',
                 status: 'queued',
-                payload: { text: 'hello' },
+                payload: options?.payload ?? { text: 'hello' },
                 recipient_address: '+12025550199',
                 contact_id: 'contact-1',
-                channel_code: 'whatsapp',
+                channel_code: options?.channelCode ?? 'whatsapp',
               },
             ],
             rowCount: 1,
@@ -263,7 +283,12 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
     };
 
     const pool = { connect: jest.fn(async () => client as unknown as PoolClient) };
-    const service = new DispatcherService(pool as unknown as Pool, stateStore, executor);
+    const service = new DispatcherService(
+      pool as unknown as Pool,
+      stateStore,
+      executor,
+      options?.smsMaxSegments ?? 10,
+    );
 
     const warnSpy = jest
       .spyOn((service as unknown as { logger: { warn: (m: unknown) => void } }).logger, 'warn')
@@ -499,6 +524,126 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
 
       const queueDelete = queries.find((q) => q.sql.includes('DELETE FROM message_dispatch_queue'));
       expect(queueDelete).toBeDefined();
+    });
+  });
+
+  // --- Gemini review F-2: the dispatch-time single-part defence with SMS_SEGMENT_CEILING = 1 ------
+
+  describe('SMS segment ceiling 1 (D5/E single-part pilot) at the dispatch boundary', () => {
+    const DLT = {
+      entityId: '1201159123456789012',
+      templateId: '1207161234567890123',
+      headerId: 'ALENDE',
+    };
+    const smsCandidates = [
+      { id: 'opa-1', provider_id: 'p-sms', priority: 1, provider_status: 'active' as const },
+    ];
+    const sqlOf = (queries: { sql: string }[]) => queries.map((q) => q.sql);
+    const indexOf = (queries: { sql: string }[], fragment: string) =>
+      sqlOf(queries).findIndex((q) => q.includes(fragment));
+
+    it('refuses a stored multipart SMS fail-closed: failed + event + settlement + dequeue + COMMIT, no provider selection, admission, attempt or submission', async () => {
+      const { service, admitMock, executor, queries, errorSpy } = makeDispatcherWithCandidates(
+        smsCandidates,
+        {
+          smsMaxSegments: 1,
+          channelCode: 'sms',
+          payload: { text: 'a'.repeat(161), dlt: DLT },
+          billingEnforced: true,
+        },
+      );
+
+      const result = await service.processClaim(claim);
+
+      const reason =
+        'SMS_MULTIPART_NOT_ALLOWED: stored SMS text needs 2 segments; this deployment dispatches single-part SMS only';
+      expect(result).toEqual({ messageId: claim.messageId, outcome: 'failed', error: reason });
+
+      // No provider is selected, admitted or called, and no attempt row is written.
+      expect(executor.execute).not.toHaveBeenCalled();
+      expect(admitMock).not.toHaveBeenCalled();
+      expect(indexOf(queries, 'FROM organization_provider_assignments')).toBe(-1);
+      expect(indexOf(queries, 'INSERT INTO message_attempts')).toBe(-1);
+      expect(sqlOf(queries)).not.toContain('ROLLBACK');
+
+      // The message fails permanently with the refusal reason.
+      const update = queries.find((q) => q.sql.includes("SET status = 'failed'"));
+      expect(update?.params).toEqual([reason, claim.messageId]);
+      const event = queries.find((q) => q.sql.includes("'message.failed'"));
+      expect(JSON.parse(String(event?.params?.[3]))).toEqual({ reason, attempts: 0 });
+
+      // Billing-enforced message: the message settlement runs (it releases the reservation and
+      // posts no charge for a failed message, migration 0054), inside the same transaction,
+      // after the event and before the queue row is deleted and the transaction commits.
+      const settle = indexOf(queries, 'app_dispatch_message_settle()');
+      const dequeue = indexOf(queries, 'DELETE FROM message_dispatch_queue');
+      const commit = sqlOf(queries).lastIndexOf('COMMIT');
+      expect(
+        sqlOf(queries).filter((q) => q.includes('app_dispatch_message_settle()')),
+      ).toHaveLength(1);
+      expect(indexOf(queries, "'message.failed'")).toBeLessThan(settle);
+      expect(settle).toBeLessThan(dequeue);
+      expect(dequeue).toBeLessThan(commit);
+      expect(commit).toBe(queries.length - 1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses a stored UCS-2 71-character SMS, and a stored maxSegments of 10 cannot raise the ceiling', async () => {
+      const { service, executor, admitMock } = makeDispatcherWithCandidates(smsCandidates, {
+        smsMaxSegments: 1,
+        channelCode: 'sms',
+        payload: { text: 'я'.repeat(71), dlt: DLT, maxSegments: 10 },
+      });
+
+      const result = await service.processClaim(claim);
+
+      expect(result.outcome).toBe('failed');
+      expect(result.error).toMatch(/^SMS_MULTIPART_NOT_ALLOWED: stored SMS text needs 2 segments/);
+      expect(executor.execute).not.toHaveBeenCalled();
+      expect(admitMock).not.toHaveBeenCalled();
+    });
+
+    it('a refused message submitted without billing enforcement runs no settlement', async () => {
+      const { service, executor, queries } = makeDispatcherWithCandidates(smsCandidates, {
+        smsMaxSegments: 1,
+        channelCode: 'sms',
+        payload: { text: 'a'.repeat(161), dlt: DLT },
+        billingEnforced: false,
+      });
+
+      const result = await service.processClaim(claim);
+
+      expect(result.error).toMatch(/^SMS_MULTIPART_NOT_ALLOWED: /);
+      expect(executor.execute).not.toHaveBeenCalled();
+      expect(indexOf(queries, 'app_dispatch_message_settle()')).toBe(-1);
+      expect(indexOf(queries, 'DELETE FROM message_dispatch_queue')).toBeGreaterThan(-1);
+    });
+
+    it('control: a single-part SMS (160 GSM-7) under ceiling 1 passes the boundary and is submitted once', async () => {
+      const { service, executor, admitMock } = makeDispatcherWithCandidates(smsCandidates, {
+        smsMaxSegments: 1,
+        channelCode: 'sms',
+        payload: { text: 'a'.repeat(160), dlt: DLT },
+      });
+
+      const result = await service.processClaim(claim);
+
+      expect(result.error ?? '').not.toMatch(/SMS_MULTIPART_NOT_ALLOWED/);
+      expect(admitMock).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'p-sms');
+      expect(executor.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('control: the same 161-character SMS under the development ceiling of 10 is not refused at the boundary', async () => {
+      const { service, executor } = makeDispatcherWithCandidates(smsCandidates, {
+        smsMaxSegments: 10,
+        channelCode: 'sms',
+        payload: { text: 'a'.repeat(161), dlt: DLT },
+      });
+
+      const result = await service.processClaim(claim);
+
+      expect(result.error ?? '').not.toMatch(/SMS_MULTIPART_NOT_ALLOWED/);
+      expect(executor.execute).toHaveBeenCalledTimes(1);
     });
   });
 });

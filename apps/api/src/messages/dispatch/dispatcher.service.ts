@@ -175,12 +175,26 @@ export class DispatcherService {
     @Inject(DISPATCH_POOL) private readonly pool: Pool,
     private readonly providerStateStore: ProviderStateStore,
     private readonly executor: ProviderSubmissionExecutor,
+    /**
+     * `SMS_MAX_SEGMENTS` (D5/E); the dispatch re-check refuses a stored text above it. Required,
+     * with no default (Gemini review F-1): an unbound token fails dependency resolution at
+     * startup, and a value outside 1..10 fails construction, so the dispatcher can never run
+     * with a ceiling other than the validated configuration.
+     */
+    @Inject(SMS_SEGMENT_CEILING) private readonly smsMaxSegments: number,
     @Optional() private readonly metrics?: MetricsService,
-    /** `SMS_MAX_SEGMENTS` (D5/E); the dispatch re-check refuses a stored text above it. */
-    @Optional()
-    @Inject(SMS_SEGMENT_CEILING)
-    private readonly smsMaxSegments: number = SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS,
-  ) {}
+  ) {
+    if (
+      typeof smsMaxSegments !== 'number' ||
+      !Number.isInteger(smsMaxSegments) ||
+      smsMaxSegments < 1 ||
+      smsMaxSegments > SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS
+    ) {
+      throw new Error(
+        `DispatcherService: the SMS segment ceiling must be an integer from 1 to ${SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS}`,
+      );
+    }
+  }
 
   /**
    * Claims up to `limit` available messages using `FOR UPDATE SKIP LOCKED`.
