@@ -300,8 +300,8 @@ Claude is tasked with completing the **WhatsApp Console Usability & Meta Sandbox
 #### Group A: Immediate Start (No External Blockers, No Security Review Required)
 - **Task A.1 (Contact Lookup Picker):** Enhance `apps/web/src/components/whatsapp/whatsapp-send-panel.tsx` by adding a searchable contact dropdown querying `GET /api/v1/workspaces/:wid/contacts` to auto-populate the recipient E.164 phone field.
 - **Task A.2 (Template Variable Filler & Live Preview):** In `WhatsAppSendPanel`, render dynamic input fields for each detected variable (`{{1}}`, `{{2}}`, etc.) with real-time text replacement preview and character counter.
-- **Task A.3 (Real-Time In-Flight Polling):** Update `apps/web/src/app/(console)/whatsapp/page.tsx` to poll `GET /api/v1/messages/:id` every 1s while status is non-terminal, smoothly transitioning to `AttemptHistoryCard` upon settlement.
-- **Task A.4 (Meta Cloud API Payload Serializer Unit Tests):** Create `apps/api/src/provider-adapters/meta-whatsapp/meta-payload.serializer.ts` with comprehensive unit tests for template messages and freeform text per Meta Graph API v21.0 specification.
+- **Task A.3 (Real-Time In-Flight Polling):** Update `apps/web/src/app/(console)/whatsapp/page.tsx` and `apps/web/src/components/whatsapp/use-message-polling.ts` to poll `GET /api/v1/messages/:id` every 1s while status is non-terminal (`queued`, `routing`, `submitting`), smoothly transitioning to `AttemptHistoryCard` upon submission-terminal settlement (`accepted`, `failed`, `outcome_unknown`).
+- **Task A.4 (Meta Cloud API Payload Serializer Unit Tests):** Create `apps/api/src/messages/whatsapp/meta-payload.serializer.ts` with comprehensive unit tests (`meta-payload.serializer.spec.ts`) for template messages and freeform text per Meta Graph API v21.0 specification.
 
 #### Group B: Security Design Review Required (Pre-Implementation Architectural Gates)
 - **Task B.1 (Pilot Authorization Mechanism Design):**
@@ -323,28 +323,29 @@ Claude is tasked with completing the **WhatsApp Console Usability & Meta Sandbox
 To achieve formal sign-off for Week 1 (WhatsApp Customer Experience + Meta Sandbox Integration), the implementation must satisfy all four acceptance gates:
 
 #### Gate 1: Console Usability & Customer Experience
-- [ ] **Contact Picker Dropdown:** `WhatsAppSendPanel` integrates a searchable contact lookup querying `GET /api/v1/workspaces/:wid/contacts`. Selecting a contact auto-populates the recipient E.164 phone number.
-- [ ] **Dynamic Variable Form & Live Preview:** When an approved template with parameters (`{{1}}`, `{{2}}`, etc.) is selected, corresponding input fields dynamically generate. A real-time preview card renders the interpolated message body with character counter.
-- [ ] **In-Flight Dispatch Polling:** After dispatch initiation, the console polls `GET /api/v1/messages/:id` every 1,000 ms while the message is in `queued` or `sending` state, smoothly transitioning to `AttemptHistoryCard` upon reaching a terminal state (`delivered`, `failed`, `undelivered`).
-- [ ] **State Resilience & Empty States:** Handles empty contact list, empty template list, and API network dropouts gracefully with contextual error banners and zero unhandled console exceptions.
+- [x] **Contact Picker Dropdown:** `WhatsAppSendPanel` integrates a searchable contact lookup querying `GET /api/v1/workspaces/:wid/contacts` (`sort=-createdAt`, gated by `contacts.read`). Selecting an active phone identity auto-populates the recipient E.164 phone number.
+- [x] **Dynamic Variable Form & Live Preview:** When an approved template with parameters (`{{1}}`, `{{2}}`, etc.) is selected, corresponding input fields dynamically generate. A real-time preview card renders the interpolated message body with character counter.
+- [x] **In-Flight Dispatch Polling:** After dispatch initiation, the console polls `GET /api/v1/messages/:id` every 1,000 ms while the message is in non-terminal state (`queued`, `routing`, `submitting`), cleanly transitioning to `AttemptHistoryCard` upon reaching a submission-terminal state (`accepted`, `failed`, `outcome_unknown`), with 429/exponential backoff and 60s timeout pause/resume.
+- [x] **State Resilience & Empty States:** Handles empty contact list, contact-fetch errors, empty template list, missing WhatsApp channel, and API network dropouts gracefully with contextual error banners and zero unhandled console exceptions.
 
 #### Gate 2: Meta Cloud API Sandbox Adapter & Serialization
-- [ ] **Adapter Contract Implementation:** `MetaCloudApiSandboxAdapter` implements `GuardedProviderAdapter` and is registered under `PROVIDER_ADAPTER_KEYS = ['simulator', 'meta_whatsapp_sandbox']`.
-- [ ] **Payload Serialization:** `meta-payload.serializer.ts` correctly formats Meta Graph API v21.0 JSON payloads for template messages (header, body, button parameters) and freeform text messages.
-- [ ] **Response & Error Mapping:** Successfully maps Meta Graph API response (`messages[0].id`) to `providerMessageRef` (`wamid`) and maps Meta HTTP error codes (e.g., 190 invalid token, 131030 recipient not in sandbox, 130429 rate limit) into ACC's `ProviderAttemptError` taxonomy.
-- [ ] **Inbound Webhook Verification:** Webhook ingress verifies Meta's `hub.verify_token` GET challenge and validates inbound POST payload signatures using HMAC-SHA256 against the configured app secret.
+- [ ] **Adapter Contract Implementation (Task C.1 — Deferred):** `MetaCloudApiSandboxAdapter` implements `GuardedProviderAdapter` and is registered under `PROVIDER_ADAPTER_KEYS = ['simulator', 'meta_whatsapp_sandbox']`. *(Pending CTO authorization & sandbox credentials; `PROVIDER_ADAPTER_KEYS` remains `['simulator']`.)*
+- [x] **Payload Serialization (Task A.4):** `apps/api/src/messages/whatsapp/meta-payload.serializer.ts` formats Meta Graph API v21.0 JSON payloads for template messages (header, body, button parameters, named parameters) and freeform text messages.
+- [x] **Response & Error Mapping (Task A.4):** Pure helper functions map Meta Graph API response (`messages[0].id`) to `providerMessageId` (`wamid`) and map Meta HTTP error codes (190, 131030, 132000, 130429, 131000, etc.) into ACC's `ProviderFailure` taxonomy. *(Not yet wired into a live adapter.)*
+- [ ] **Inbound Webhook Verification (Task C.1 — Deferred):** Webhook ingress verifies Meta's `hub.verify_token` GET challenge and validates inbound POST payload signatures using HMAC-SHA256 against the configured app secret.
 
 #### Gate 3: Security Invariants & Disablement Integrity
-- [ ] **Global Disablement Default:** `RELEASE_MESSAGING_DISABLED=true` remains the default environment configuration. All 13 G-1 protected routes refuse requests with 409 `MESSAGING_NOT_AVAILABLE` before validation or database writes.
-- [ ] **Fail-Closed Pilot Gate:** `PILOT_MESSAGING_ENABLED=false` is enforced by default. No tenant can bypass messaging guards without explicit tenant capability enablement, which requires separate CTO authorization and independent security review.
-- [ ] **Zero Live Traffic Invariant:** Zero messages transmitted to live customer phone numbers. All sandbox testing is strictly confined to Meta Developer Sandbox pre-registered test recipient numbers.
-- [ ] **Credential Security Lifecycle:** Zero credentials, access tokens, app secrets, or WABA IDs stored in Git, database migrations, test fixtures, or log outputs. All credentials accessed strictly through `SecretsPort` / environment KMS interfaces.
+- [x] **Global Disablement Default:** `RELEASE_MESSAGING_DISABLED=true` remains enforced across all 14 `@ReleaseMessagingGuarded()` handlers returning `409 MESSAGING_NOT_AVAILABLE` before validation or database writes.
+- [ ] **Fail-Closed Pilot Gate (Task B.1 — Design Proposed in ADR-019):** `PILOT_MESSAGING_ENABLED=false` implementation deferred pending independent security architecture review and explicit CTO authorization.
+- [x] **Zero Live Traffic Invariant:** Zero messages transmitted to live customer phone numbers; zero outbound Meta network calls exist in code.
+- [ ] **Credential Security Lifecycle (Task B.2 — Design Proposed in ADR-020):** Zero credentials, access tokens, app secrets, or WABA IDs exist in Git, migrations, fixtures, or logs; runtime `SecretsPort` wiring for Meta credentials deferred to C.1.
 
 #### Gate 4: Test Coverage & Verification Evidence
-- [ ] **Unit Test Suite:** 100% pass on `meta-payload.serializer.spec.ts` (covering all template component types, parameters, currency, and date formats).
-- [ ] **Component Unit Tests:** 100% pass on `whatsapp-send-panel.spec.tsx` verifying variable binding and contact selection.
-- [ ] **Browser E2E Conformance:** Automated Playwright spec verifying the complete authoring, variable filling, and preview cycle.
-- [ ] **Zero Migration Drift:** Zero database migrations applied during Week 1 (existing Phase 5 schema covers provider attributes and message attempts).
+- [x] **Serializer Unit Test Suite:** `apps/api/src/messages/whatsapp/meta-payload.serializer.spec.ts` passing (covering E.164 normalization, text/template/named/media/button validation, response parsing, and error classification).
+- [x] **Frontend Hook & Component Tests:** `apps/web/src/components/whatsapp/use-message-polling.test.ts`, `whatsapp-templates.test.ts`, and `whatsapp-send-panel.test.ts` passing.
+- [x] **Isolated Browser Behavioral Suite:** `apps/web/e2e/whatsapp-week1/` (esbuild + Playwright Chromium against mocked API routes, zero backend egress) verifying contact picker, org-switch isolation, identity resolution race guards, and live polling lifecycle.
+- [ ] **Full-Stack Live E2E Conformance:** Live-stack Playwright suite (`apps/web/e2e/whatsapp-console.spec.ts`) covering template creation + contact picker + dispatch against a running API/DB when G-1 pilot/sandbox testing is authorized.
+- [x] **Zero Migration Drift:** Zero database migrations applied during Week 1.
 
 ---
 

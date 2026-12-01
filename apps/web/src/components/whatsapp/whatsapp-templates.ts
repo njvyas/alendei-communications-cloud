@@ -111,34 +111,6 @@ export function filterContactsForPicker(
   });
 }
 
-/**
- * Finds the preferred WhatsApp or phone address from a contact's identities list.
- */
-export function resolveContactPhoneAddress(
-  identities: readonly ContactIdentityResponse[],
-  whatsappChannelId?: string,
-): string | null {
-  if (identities.length === 0) return null;
-
-  // 1. WhatsApp channel match
-  if (whatsappChannelId) {
-    const wa = identities.find((i) => i.channelId === whatsappChannelId && i.status === 'active');
-    if (wa) return wa.normalizedAddress || wa.rawAddress;
-  }
-
-  // 2. Primary active identity
-  const primary = identities.find((i) => i.isPrimary && i.status === 'active');
-  if (primary) return primary.normalizedAddress || primary.rawAddress;
-
-  // 3. Any active identity
-  const active = identities.find((i) => i.status === 'active');
-  if (active) return active.normalizedAddress || active.rawAddress;
-
-  // 4. Fallback to first
-  const first = identities[0];
-  return first ? first.normalizedAddress || first.rawAddress : null;
-}
-
 /** Client-side E.164 regex matching 7 to 15 digits starting with country code 1-9 (IR-01). */
 export const CLIENT_E164_REGEX = /^\+[1-9]\d{6,14}$/;
 
@@ -148,4 +120,54 @@ export const CLIENT_E164_REGEX = /^\+[1-9]\d{6,14}$/;
  */
 export function isValidE164Recipient(recipient: string): boolean {
   return CLIENT_E164_REGEX.test(recipient.trim());
+}
+
+/**
+ * Extracts a canonical E.164 phone number from a contact identity, or returns null
+ * if the identity is an email or otherwise not a valid phone address.
+ */
+function extractPhoneIdentityAddress(identity: ContactIdentityResponse): string | null {
+  const candidates = [identity.normalizedAddress, identity.rawAddress];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('@')) continue;
+    const compact = trimmed.replace(/[\s\-()]/g, '');
+    if (CLIENT_E164_REGEX.test(compact)) {
+      return compact;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the preferred active WhatsApp or phone address from a contact's identities list.
+ * Strictly requires `status === 'active'` and a valid E.164 phone address; email and
+ * inactive identities are never selected.
+ */
+export function resolveContactPhoneAddress(
+  identities: readonly ContactIdentityResponse[],
+  whatsappChannelId?: string,
+): string | null {
+  const activePhoneIdentities = identities
+    .filter((i) => i.status === 'active')
+    .map((i) => ({ identity: i, phone: extractPhoneIdentityAddress(i) }))
+    .filter((entry): entry is { identity: ContactIdentityResponse; phone: string } =>
+      Boolean(entry.phone),
+    );
+
+  if (activePhoneIdentities.length === 0) return null;
+
+  // 1. Active WhatsApp channel match
+  if (whatsappChannelId) {
+    const wa = activePhoneIdentities.find((e) => e.identity.channelId === whatsappChannelId);
+    if (wa) return wa.phone;
+  }
+
+  // 2. Primary active phone identity
+  const primary = activePhoneIdentities.find((e) => e.identity.isPrimary);
+  if (primary) return primary.phone;
+
+  // 3. Any active phone identity
+  return activePhoneIdentities[0]?.phone ?? null;
 }

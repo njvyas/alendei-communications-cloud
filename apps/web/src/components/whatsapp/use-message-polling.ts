@@ -6,6 +6,8 @@ import { isTerminalMessageStatus, type MessageStatus } from '@acc/contracts';
 import { ApiError, messagesApi, type MessageDetailWithAttempts } from '@/lib/api-client';
 
 export interface UseMessagePollingOptions {
+  /** Active organization ID used to partition query cache keys across org switches. */
+  organizationId?: string | null;
   /** Initial polling interval in milliseconds. Defaults to 1000 ms. */
   initialIntervalMs?: number;
   /** Maximum interval during transient-error backoff. Defaults to 10000 ms. */
@@ -107,6 +109,7 @@ export function useMessagePolling(
   options: UseMessagePollingOptions = {},
 ): UseMessagePollingResult {
   const {
+    organizationId,
     initialIntervalMs = DEFAULT_INITIAL_INTERVAL_MS,
     maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
     rateLimitBackoffMs = DEFAULT_RATE_LIMIT_BACKOFF_MS,
@@ -116,77 +119,106 @@ export function useMessagePolling(
 
   const queryClient = useQueryClient();
   const startTimeRef = useRef<number>(Date.now());
-  const [consecutiveErrors, setConsecutiveErrors] = useState(0);
+  const consecutiveErrorsRef = useRef<number>(0);
+  const isRateLimitedRef = useRef<boolean>(false);
+
+  const [startTimeMs, setStartTimeMs] = useState<number>(() => startTimeRef.current);
   const [isRateLimited, setIsRateLimited] = useState(false);
   const [isTimedOut, setIsTimedOut] = useState(false);
 
-  // Reset timer and backoff state when messageId changes
+  const queryEnabled = Boolean(enabled && messageId && organizationId !== null);
+
+  // Reset timer and backoff state when messageId or organizationId changes
   useEffect(() => {
-    startTimeRef.current = Date.now();
-    setConsecutiveErrors(0);
+    const now = Date.now();
+    startTimeRef.current = now;
+    setStartTimeMs(now);
+    consecutiveErrorsRef.current = 0;
+    isRateLimitedRef.current = false;
     setIsRateLimited(false);
     setIsTimedOut(false);
-  }, [messageId]);
+  }, [messageId, organizationId]);
 
   const { data, isLoading, error, isFetching, refetch } = useQuery({
-    queryKey: ['messages', 'detail', messageId],
+    queryKey: ['messages', 'detail', organizationId ?? null, messageId],
     queryFn: async ({ signal }) => {
       try {
         const res = await messagesApi.get(messageId!, signal);
-        setConsecutiveErrors(0);
+        consecutiveErrorsRef.current = 0;
+        isRateLimitedRef.current = false;
         setIsRateLimited(false);
         return res;
       } catch (err) {
-        if (err instanceof ApiError && (err.status === 429 || err.code === 'RATE_LIMITED')) {
+        if (
+          err instanceof ApiError &&
+          (err.status === 429 || err.code === 'RATE_LIMIT_EXCEEDED' || err.code === 'RATE_LIMITED')
+        ) {
+          consecutiveErrorsRef.current = 0;
+          isRateLimitedRef.current = true;
           setIsRateLimited(true);
         } else {
-          setConsecutiveErrors((prev) => prev + 1);
+          isRateLimitedRef.current = false;
+          setIsRateLimited(false);
+          consecutiveErrorsRef.current += 1;
         }
         throw err;
       }
     },
-    enabled: Boolean(enabled && messageId),
+    enabled: queryEnabled,
+    // Disable QueryClient's built-in retry loop so calculatePollingInterval solely governs
+    // 429 and transient exponential backoff without duplicate immediate retries.
+    retry: false,
     refetchInterval: (query) => {
-      if (!messageId || !enabled) return false;
+      if (!queryEnabled || isTimedOut) return false;
 
       const currentStatus = query.state.data?.data?.status;
       const elapsed = Date.now() - startTimeRef.current;
 
-      const interval = calculatePollingInterval({
+      return calculatePollingInterval({
         status: currentStatus,
         elapsedMs: elapsed,
-        consecutiveErrors,
-        isRateLimited,
+        consecutiveErrors: consecutiveErrorsRef.current,
+        isRateLimited: isRateLimitedRef.current,
         initialIntervalMs,
         maxBackoffMs,
         rateLimitBackoffMs,
         timeoutMs,
       });
-
-      if (interval === false) {
-        if (elapsed >= timeoutMs && (!currentStatus || !isTerminalMessageStatus(currentStatus))) {
-          setIsTimedOut(true);
-        }
-        return false;
-      }
-
-      return interval;
     },
   });
 
   const message = data?.data ?? null;
   const isTerminal = Boolean(message && isTerminalMessageStatus(message.status));
-  const isPolling = Boolean(messageId && enabled && !isTerminal && !isTimedOut && isFetching);
+  const isPolling = Boolean(queryEnabled && !isTerminal && !isTimedOut && isFetching);
+
+  // Transition to timed-out state via an effect timer rather than mutating React state inside refetchInterval.
+  useEffect(() => {
+    if (!queryEnabled || isTerminal || isTimedOut) {
+      return;
+    }
+
+    const remainingMs = Math.max(0, timeoutMs - (Date.now() - startTimeRef.current));
+    const timer = setTimeout(() => {
+      setIsTimedOut(true);
+    }, remainingMs);
+
+    return () => clearTimeout(timer);
+  }, [queryEnabled, isTerminal, isTimedOut, timeoutMs, startTimeMs, messageId, organizationId]);
 
   const resetPolling = useCallback(() => {
-    startTimeRef.current = Date.now();
-    setConsecutiveErrors(0);
+    const now = Date.now();
+    startTimeRef.current = now;
+    setStartTimeMs(now);
+    consecutiveErrorsRef.current = 0;
+    isRateLimitedRef.current = false;
     setIsRateLimited(false);
     setIsTimedOut(false);
-    if (messageId) {
-      queryClient.invalidateQueries({ queryKey: ['messages', 'detail', messageId] });
+    if (messageId && organizationId !== null) {
+      void queryClient.invalidateQueries({
+        queryKey: ['messages', 'detail', organizationId ?? null, messageId],
+      });
     }
-  }, [messageId, queryClient]);
+  }, [messageId, organizationId, queryClient]);
 
   const handleRefetch = useCallback(async () => {
     await refetch();

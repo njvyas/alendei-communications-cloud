@@ -197,6 +197,68 @@ describe('Week 1 Task A.1: Contact lookup, display formatting, and phone resolut
     const phone = resolveContactPhoneAddress(identities, 'wa-channel-id');
     assert.equal(phone, '+12025550199');
   });
+
+  it('F3: rejects inactive identities, email addresses, and non-phone fallbacks', () => {
+    const identities: ContactIdentityResponse[] = [
+      {
+        id: 'id-inactive-wa',
+        workspaceId: 'ws-1',
+        contactId: 'c-03',
+        channelId: 'wa-channel-id',
+        rawAddress: '+12025550111',
+        normalizedAddress: '+12025550111',
+        isPrimary: true,
+        status: 'inactive',
+        createdAt: '2026-10-01T00:00:00Z',
+        updatedAt: '2026-10-01T00:00:00Z',
+      },
+      {
+        id: 'id-active-email',
+        workspaceId: 'ws-1',
+        contactId: 'c-03',
+        channelId: 'email-channel-id',
+        rawAddress: 'alice@example.com',
+        normalizedAddress: 'alice@example.com',
+        isPrimary: true,
+        status: 'active',
+        createdAt: '2026-10-01T00:00:00Z',
+        updatedAt: '2026-10-01T00:00:00Z',
+      },
+      {
+        id: 'id-active-invalid-phone',
+        workspaceId: 'ws-1',
+        contactId: 'c-03',
+        channelId: 'sms-channel-id',
+        rawAddress: '07911123456',
+        normalizedAddress: '07911123456',
+        isPrimary: false,
+        status: 'active',
+        createdAt: '2026-10-01T00:00:00Z',
+        updatedAt: '2026-10-01T00:00:00Z',
+      },
+    ];
+
+    assert.equal(resolveContactPhoneAddress(identities, 'wa-channel-id'), null);
+  });
+
+  it('F3: normalizes formatted active phone rawAddress when normalizedAddress is empty', () => {
+    const identities: ContactIdentityResponse[] = [
+      {
+        id: 'id-formatted-phone',
+        workspaceId: 'ws-1',
+        contactId: 'c-04',
+        channelId: 'sms-channel-id',
+        rawAddress: '+1 (202) 555-0142',
+        normalizedAddress: '',
+        isPrimary: true,
+        status: 'active',
+        createdAt: '2026-10-01T00:00:00Z',
+        updatedAt: '2026-10-01T00:00:00Z',
+      },
+    ];
+
+    assert.equal(resolveContactPhoneAddress(identities, 'wa-channel-id'), '+12025550142');
+  });
 });
 
 describe('IR-01: Client-side E.164 recipient validation regex (/^\\+[1-9]\\d{6,14}$/)', () => {

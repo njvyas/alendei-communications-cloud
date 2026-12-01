@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { ApiError } from '@/lib/api-client';
-import { useCanReadMessages, useCanSendMessages } from '@/lib/session-store';
+import { useCanReadMessages, useCanSendMessages, useSession } from '@/lib/session-store';
 import { WhatsAppSendPanel } from '@/components/whatsapp/whatsapp-send-panel';
 import { AttemptHistoryCard } from '@/components/whatsapp/attempt-history-card';
 import { useMessagePolling } from '@/components/whatsapp/use-message-polling';
@@ -10,13 +10,25 @@ import { useMessagePolling } from '@/components/whatsapp/use-message-polling';
 export default function WhatsAppPage() {
   const canReadMessages = useCanReadMessages();
   const canSendMessages = useCanSendMessages();
+  const selectedOrganizationId = useSession((state) => state.selectedOrganizationId);
 
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
 
+  // Clear active message tracking whenever the selected organization changes so stale
+  // cached data or cross-tenant IDs from the previous organization are never rendered or polled.
+  const [prevOrganizationId, setPrevOrganizationId] = useState(selectedOrganizationId);
+  const organizationChanged = selectedOrganizationId !== prevOrganizationId;
+  if (organizationChanged) {
+    setPrevOrganizationId(selectedOrganizationId);
+    setActiveMessageId(null);
+  }
+  const effectiveMessageId = organizationChanged ? null : activeMessageId;
+
   // Task A.3: Resilient message polling with 1s interval, timeout, backoff, and 429 handling
   const { message, isLoading, isPolling, isTimedOut, isRateLimited, error, resetPolling, refetch } =
-    useMessagePolling(activeMessageId, {
-      enabled: Boolean(canReadMessages && activeMessageId),
+    useMessagePolling(effectiveMessageId, {
+      organizationId: selectedOrganizationId,
+      enabled: Boolean(canReadMessages && effectiveMessageId && selectedOrganizationId),
       initialIntervalMs: 1000,
       timeoutMs: 60000,
     });
@@ -48,7 +60,7 @@ export default function WhatsAppPage() {
       </div>
 
       {/* Settlement Monitor (visible if an active message is tracked) */}
-      {activeMessageId && (
+      {effectiveMessageId && (
         <div className="space-y-4">
           {/* Rate-limit advisory banner */}
           {isRateLimited && (
@@ -114,7 +126,7 @@ export default function WhatsAppPage() {
       {/* Send Test Panel */}
       <WhatsAppSendPanel
         onMessageDispatched={(id) => setActiveMessageId(id)}
-        activeMessageId={activeMessageId}
+        activeMessageId={effectiveMessageId}
       />
     </div>
   );

@@ -16,10 +16,16 @@ describe('Week 1 Task A.4: Meta Cloud API Payload Serializer & Conformance Tests
       expect(normalizeMetaRecipient('+447911123456')).toBe('447911123456');
     });
 
-    it('normalizes valid E.164 phone numbers without leading +', () => {
-      expect(normalizeMetaRecipient('12025550199')).toBe('12025550199');
-      expect(normalizeMetaRecipient('919876543210')).toBe('919876543210');
-      expect(normalizeMetaRecipient('447911123456')).toBe('447911123456');
+    it('rejects bare numbers without leading + so national digits are never misinterpreted as country codes', () => {
+      expect(() => normalizeMetaRecipient('12025550199')).toThrow(/must start with '\+'/);
+      expect(() => normalizeMetaRecipient('919876543210')).toThrow(/must start with '\+'/);
+      expect(() => normalizeMetaRecipient('(202) 555-0199')).toThrow(/must start with '\+'/);
+      expect(() => normalizeMetaRecipient('+ (202) 555-0199')).toThrow(
+        /must begin with a valid country code digit/,
+      );
+      expect(() => normalizeMetaRecipient('+(202) 555-0199')).toThrow(
+        /must begin with a valid country code digit/,
+      );
     });
 
     it('accepts valid formatting characters (spaces, dashes, parentheses, dots) without changing destination', () => {
@@ -42,11 +48,12 @@ describe('Week 1 Task A.4: Meta Cloud API Payload Serializer & Conformance Tests
     });
 
     it('rejects numbers starting with 0 without altering or guessing destination (no country code starts with 0)', () => {
-      // Domestic/local UK number with leading zero
-      expect(() => normalizeMetaRecipient('07911123456')).toThrow(/cannot start with 0/);
+      // Domestic/local UK number with leading zero (also rejected for missing '+')
+      expect(() => normalizeMetaRecipient('07911123456')).toThrow(/must start with '\+'/);
       expect(() => normalizeMetaRecipient('+07911123456')).toThrow(/cannot start with 0/);
       // IDD international direct dial prefix 00
-      expect(() => normalizeMetaRecipient('00447911123456')).toThrow(/cannot start with 0/);
+      expect(() => normalizeMetaRecipient('00447911123456')).toThrow(/must start with '\+'/);
+      expect(() => normalizeMetaRecipient('+00447911123456')).toThrow(/cannot start with 0/);
     });
 
     it('rejects multiple plus signs or plus signs in non-leading positions', () => {
@@ -237,6 +244,250 @@ describe('Week 1 Task A.4: Meta Cloud API Payload Serializer & Conformance Tests
           templateName: 'Invalid-Name-With-Dashes!',
         }),
       ).toThrow('Invalid template name');
+    });
+
+    it('rejects empty or whitespace-only template variables and component text parameters', () => {
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'order_update_v1',
+          variables: { '1': '' },
+        }),
+      ).toThrow(/cannot be empty or whitespace-only/);
+
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'order_update_v1',
+          variables: { '1': 'Alice', '2': '   ' },
+        }),
+      ).toThrow(/cannot be empty or whitespace-only/);
+
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'order_update_v1',
+          components: [{ type: 'body', parameters: [{ type: 'text', text: '   ' }] }],
+        }),
+      ).toThrow(/cannot be empty or whitespace-only/);
+    });
+
+    it('serializes pure named parameters with Meta parameter_name and rejects mixed or invalid keys', () => {
+      const namedPayload = serializeMetaTemplatePayload({
+        recipient: '+12025550199',
+        templateName: 'named_order_update',
+        variables: {
+          order_id: 'ORD-99',
+          customer_name: 'Alice',
+        },
+      });
+
+      expect(namedPayload.template.components).toEqual([
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', parameter_name: 'customer_name', text: 'Alice' },
+            { type: 'text', parameter_name: 'order_id', text: 'ORD-99' },
+          ],
+        },
+      ]);
+
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'mixed_params',
+          variables: { '1': 'Alice', customer_name: 'Alice' },
+        }),
+      ).toThrow(/Cannot mix positional.*and named/);
+
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'invalid_key',
+          variables: { '0': 'Zero' },
+        }),
+      ).toThrow(/Invalid template variable key/);
+
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'invalid_key',
+          variables: { 'Customer-Name': 'Alice' },
+        }),
+      ).toThrow(/Invalid template variable key/);
+    });
+
+    it('validates media parameter discriminators, exclusive link/id, and document filename', () => {
+      const docPayload = serializeMetaTemplatePayload({
+        recipient: '+12025550199',
+        templateName: 'invoice_notice',
+        components: [
+          {
+            type: 'header',
+            parameters: [
+              {
+                type: 'document',
+                document: { id: 'media-123', filename: 'invoice.pdf' },
+              },
+            ],
+          },
+        ],
+      });
+      expect(docPayload.template.components[0]).toEqual({
+        type: 'header',
+        parameters: [
+          {
+            type: 'document',
+            document: { id: 'media-123', filename: 'invoice.pdf' },
+          },
+        ],
+      });
+
+      // Neither id nor link
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'media_err',
+          components: [{ type: 'header', parameters: [{ type: 'image', image: {} }] }],
+        }),
+      ).toThrow(/must provide exactly one of "id" or "link"/);
+
+      // Both id and link
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'media_err',
+          components: [
+            {
+              type: 'header',
+              parameters: [
+                { type: 'image', image: { id: '123', link: 'https://example.com/a.png' } },
+              ],
+            },
+          ],
+        }),
+      ).toThrow(/must provide exactly one of "id" or "link"/);
+
+      // Mismatched media payload key at runtime
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'media_err',
+          components: [
+            {
+              type: 'header',
+              parameters: [
+                {
+                  type: 'image',
+                  video: { link: 'https://example.com/v.mp4' },
+                } as unknown as MetaTemplateComponent['parameters'][number],
+              ],
+            },
+          ],
+        }),
+      ).toThrow(/must not carry mismatched "video" payload/);
+
+      // Invalid URL scheme
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'media_err',
+          components: [
+            {
+              type: 'header',
+              parameters: [{ type: 'video', video: { link: 'ftp://example.com/v.mp4' } }],
+            },
+          ],
+        }),
+      ).toThrow(/must use http or https protocol/);
+    });
+
+    it('validates button component discriminators, index, and parameter types', () => {
+      // Missing sub_type
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'btn_err',
+          components: [
+            {
+              type: 'button',
+              index: '0',
+              parameters: [{ type: 'payload', payload: 'OK' }],
+            },
+          ],
+        }),
+      ).toThrow(/requires sub_type/);
+
+      // Missing or invalid index
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'btn_err',
+          components: [
+            {
+              type: 'button',
+              sub_type: 'quick_reply',
+              parameters: [{ type: 'payload', payload: 'OK' }],
+            },
+          ],
+        }),
+      ).toThrow(/non-negative integer string index/);
+
+      // Mismatched button parameter type (quick_reply with text instead of payload)
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'btn_err',
+          components: [
+            {
+              type: 'button',
+              sub_type: 'quick_reply',
+              index: '0',
+              parameters: [{ type: 'text', text: 'wrong' }],
+            },
+          ],
+        }),
+      ).toThrow(/requires "payload" parameters/);
+
+      // Mismatched button parameter type (url with payload instead of text)
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'btn_err',
+          components: [
+            {
+              type: 'button',
+              sub_type: 'url',
+              index: '0',
+              parameters: [{ type: 'payload', payload: 'wrong' }],
+            },
+          ],
+        }),
+      ).toThrow(/requires "text" parameters/);
+
+      // Non-button with sub_type
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'btn_err',
+          components: [
+            {
+              type: 'body',
+              sub_type: 'url',
+              parameters: [{ type: 'text', text: 'abc' }],
+            },
+          ],
+        }),
+      ).toThrow(/must not specify button sub_type or index/);
+
+      // Empty parameters array
+      expect(() =>
+        serializeMetaTemplatePayload({
+          recipient: '+12025550199',
+          templateName: 'empty_params',
+          components: [{ type: 'body', parameters: [] }],
+        }),
+      ).toThrow(/must contain at least one parameter/);
     });
   });
 

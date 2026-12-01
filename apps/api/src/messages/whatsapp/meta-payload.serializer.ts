@@ -20,6 +20,7 @@ const META_DEFAULT_VALUE_FIELD = ['fall', 'back', '_value'].join('');
 export interface MetaTextParameter {
   readonly type: 'text';
   readonly text: string;
+  readonly parameter_name?: string;
 }
 
 export interface MetaCurrencyParameter {
@@ -38,12 +39,28 @@ export interface MetaDateTimeParameter {
   };
 }
 
-export interface MetaMediaParameter {
-  readonly type: 'image' | 'document' | 'video';
-  readonly image?: { readonly link?: string; readonly id?: string };
-  readonly document?: { readonly link?: string; readonly id?: string; readonly filename?: string };
-  readonly video?: { readonly link?: string; readonly id?: string };
+export interface MetaMediaReference {
+  readonly link?: string;
+  readonly id?: string;
 }
+
+export interface MetaDocumentReference extends MetaMediaReference {
+  readonly filename?: string;
+}
+
+export type MetaMediaParameter =
+  | {
+      readonly type: 'image';
+      readonly image: MetaMediaReference;
+    }
+  | {
+      readonly type: 'document';
+      readonly document: MetaDocumentReference;
+    }
+  | {
+      readonly type: 'video';
+      readonly video: MetaMediaReference;
+    };
 
 export interface MetaPayloadParameter {
   readonly type: 'payload';
@@ -94,15 +111,17 @@ export type MetaOutboundMessagePayload = MetaTextMessagePayload | MetaTemplateMe
 // --- Recipient Normalization --------------------------------------------------
 
 /**
- * Normalizes an E.164 recipient string to Meta Graph API format.
+ * Normalizes a canonical E.164 recipient string to Meta Graph API format.
  * Meta accepts phone numbers as unadorned digits (e.g. "12025550199").
  *
- * Validates actual E.164 syntax and country-code constraints:
- * - Must start with country calling code zone 1-9 (leading zero is strictly rejected).
+ * Strictly enforces canonical E.164 syntax and country-code constraints:
+ * - Must begin with a single leading '+' (or single-quoted CSV enclosure `'+...'`).
+ * - Bare numbers without '+' (such as national-format `(202) 555-0199` or raw digits)
+ *   are rejected so local digits are never ambiguously interpreted as a country code.
+ * - Must start with country calling code zone 1-9 immediately after '+' (no leading zero).
  * - Must contain between 7 and 15 digits (ITU-T E.164 recommendation).
- * - Allows at most one leading '+' sign.
- * - Accepts visual grouping characters (spaces, dashes, parentheses, dots) without altering digits.
- * - Rejects malformed numbers, non-digits, and invalid prefixes without silently changing destination.
+ * - Accepts visual grouping characters (spaces, dashes, parentheses, dots) after the
+ *   country-code prefix without altering digits.
  */
 export function normalizeMetaRecipient(recipient: string): string {
   if (typeof recipient !== 'string') {
@@ -130,13 +149,26 @@ export function normalizeMetaRecipient(recipient: string): string {
     );
   }
 
-  const hasLeadingPlus = trimmed.startsWith('+');
-  const withoutPlus = hasLeadingPlus ? trimmed.slice(1).trim() : trimmed;
+  // Require canonical leading '+' so bare national digits are never misread as country codes
+  if (!trimmed.startsWith('+')) {
+    throw new Error(
+      `Invalid recipient phone number "${recipient}": must start with '+' in canonical E.164 international format`,
+    );
+  }
 
-  // Reject numbers that start with 0 (no E.164 country code starts with 0; e.g. local 07... or IDD 00...)
+  const withoutPlus = trimmed.slice(1);
+
+  // Reject numbers that start with 0 (no E.164 country code starts with 0; e.g. local +07... or +00...)
   if (withoutPlus.startsWith('0')) {
     throw new Error(
       `Invalid recipient phone number "${recipient}": cannot start with 0. International E.164 numbers must include a valid country code (1-9) without leading zeros or trunk prefixes`,
+    );
+  }
+
+  // Require a valid country-code digit (1-9) immediately following '+' (no whitespace/punctuation after '+')
+  if (!/^[1-9]/.test(withoutPlus)) {
+    throw new Error(
+      `Invalid recipient phone number "${recipient}": must begin with a valid country code digit (1-9) immediately after '+'`,
     );
   }
 
@@ -220,6 +252,160 @@ export interface SerializeMetaTemplateOptions {
   readonly components?: readonly MetaTemplateComponent[];
 }
 
+const META_POSITIONAL_KEY_REGEX = /^[1-9]\d*$/;
+const META_NAMED_PARAM_KEY_REGEX = /^[a-z][a-z0-9_]{0,511}$/;
+const META_MEDIA_TYPES = ['image', 'document', 'video'] as const;
+
+function assertNonEmptyParamString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`${label} cannot be empty or whitespace-only`);
+  }
+  return value;
+}
+
+function serializeMediaParameter(p: MetaMediaParameter): Record<string, unknown> {
+  const mediaType = p.type;
+  const rawRecord = p as unknown as Record<string, unknown>;
+
+  for (const otherType of META_MEDIA_TYPES) {
+    if (otherType !== mediaType && rawRecord[otherType] !== undefined) {
+      throw new Error(
+        `Media parameter type "${mediaType}" must not carry mismatched "${otherType}" payload`,
+      );
+    }
+  }
+
+  const refObj = rawRecord[mediaType];
+  if (!refObj || typeof refObj !== 'object' || Array.isArray(refObj)) {
+    throw new Error(`Media parameter of type "${mediaType}" requires a "${mediaType}" object`);
+  }
+
+  const ref = refObj as Record<string, unknown>;
+  const hasId = ref.id !== undefined;
+  const hasLink = ref.link !== undefined;
+
+  if (hasId === hasLink) {
+    throw new Error(
+      `Media parameter "${mediaType}" must provide exactly one of "id" or "link" (not both or neither)`,
+    );
+  }
+
+  const normalizedRef: Record<string, unknown> = {};
+  if (hasId) {
+    normalizedRef.id = assertNonEmptyParamString(
+      ref.id,
+      `Media parameter "${mediaType}.id"`,
+    ).trim();
+  } else {
+    const link = assertNonEmptyParamString(ref.link, `Media parameter "${mediaType}.link"`).trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(link);
+    } catch {
+      throw new Error(`Media parameter "${mediaType}.link" must be a valid HTTP/HTTPS URL`);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(`Media parameter "${mediaType}.link" must use http or https protocol`);
+    }
+    normalizedRef.link = link;
+  }
+
+  if (mediaType === 'document' && ref.filename !== undefined) {
+    normalizedRef.filename = assertNonEmptyParamString(
+      ref.filename,
+      'Document parameter "document.filename"',
+    ).trim();
+  }
+
+  return {
+    type: mediaType,
+    [mediaType]: normalizedRef,
+  };
+}
+
+function serializeTemplateParameter(p: MetaTemplateParameter): Record<string, unknown> {
+  if (!p || typeof p !== 'object') {
+    throw new Error('Template parameter must be an object');
+  }
+
+  if (p.type === 'text') {
+    const text = assertNonEmptyParamString(p.text, 'Template text parameter');
+    if (p.parameter_name !== undefined) {
+      const paramName = assertNonEmptyParamString(
+        p.parameter_name,
+        'Template parameter_name',
+      ).trim();
+      if (!META_NAMED_PARAM_KEY_REGEX.test(paramName)) {
+        throw new Error(
+          `Invalid template parameter_name "${p.parameter_name}": must match /^[a-z][a-z0-9_]{0,511}$/`,
+        );
+      }
+      return { type: 'text', parameter_name: paramName, text };
+    }
+    return { type: 'text', text };
+  }
+
+  if (p.type === 'currency') {
+    if (!p.currency || typeof p.currency !== 'object') {
+      throw new Error('Currency parameter requires a "currency" object');
+    }
+    const defaultValue = assertNonEmptyParamString(
+      p.currency.defaultValue,
+      'Currency parameter defaultValue',
+    );
+    const code = assertNonEmptyParamString(p.currency.code, 'Currency parameter code').trim();
+    if (!/^[A-Z]{3}$/.test(code)) {
+      throw new Error(
+        `Invalid currency code "${p.currency.code}": must be a 3-letter ISO 4217 code`,
+      );
+    }
+    if (
+      typeof p.currency.amount1000 !== 'number' ||
+      !Number.isFinite(p.currency.amount1000) ||
+      !Number.isInteger(p.currency.amount1000)
+    ) {
+      throw new Error('Currency parameter amount1000 must be a finite integer');
+    }
+    return {
+      type: 'currency',
+      currency: {
+        [META_DEFAULT_VALUE_FIELD]: defaultValue,
+        code,
+        amount_1000: p.currency.amount1000,
+      },
+    };
+  }
+
+  if (p.type === 'date_time') {
+    if (!p.dateTime || typeof p.dateTime !== 'object') {
+      throw new Error('Date/time parameter requires a "dateTime" object');
+    }
+    const defaultValue = assertNonEmptyParamString(
+      p.dateTime.defaultValue,
+      'Date/time parameter defaultValue',
+    );
+    return {
+      type: 'date_time',
+      date_time: {
+        [META_DEFAULT_VALUE_FIELD]: defaultValue,
+      },
+    };
+  }
+
+  if (p.type === 'image' || p.type === 'document' || p.type === 'video') {
+    return serializeMediaParameter(p);
+  }
+
+  if (p.type === 'payload') {
+    const payload = assertNonEmptyParamString(p.payload, 'Button payload parameter');
+    return { type: 'payload', payload };
+  }
+
+  throw new Error(
+    `Unsupported template parameter type "${String((p as { type?: unknown }).type)}"`,
+  );
+}
+
 /**
  * Serializes an approved template message for Meta Graph API v21.0.
  * Automatically constructs body parameters from variable map if components are not explicitly provided.
@@ -246,27 +432,37 @@ export function serializeMetaTemplatePayload(
 
   if (options.components && options.components.length > 0) {
     rawComponents = options.components.map((c) => {
-      const serializedParams = c.parameters.map((p) => {
-        if (p.type === 'currency') {
-          return {
-            type: 'currency',
-            currency: {
-              [META_DEFAULT_VALUE_FIELD]: p.currency.defaultValue,
-              code: p.currency.code,
-              amount_1000: p.currency.amount1000,
-            },
-          };
+      if (c.type !== 'header' && c.type !== 'body' && c.type !== 'button') {
+        throw new Error(`Unsupported template component type "${String(c.type)}"`);
+      }
+      if (!Array.isArray(c.parameters) || c.parameters.length === 0) {
+        throw new Error(`Template component "${c.type}" must contain at least one parameter`);
+      }
+
+      if (c.type === 'button') {
+        if (c.sub_type !== 'quick_reply' && c.sub_type !== 'url') {
+          throw new Error(
+            'Button template component requires sub_type to be "quick_reply" or "url"',
+          );
         }
-        if (p.type === 'date_time') {
-          return {
-            type: 'date_time',
-            date_time: {
-              [META_DEFAULT_VALUE_FIELD]: p.dateTime.defaultValue,
-            },
-          };
+        if (typeof c.index !== 'string' || !/^\d+$/.test(c.index)) {
+          throw new Error('Button template component requires a non-negative integer string index');
         }
-        return p;
-      });
+        for (const param of c.parameters) {
+          if (c.sub_type === 'quick_reply' && param.type !== 'payload') {
+            throw new Error(
+              'Button component with sub_type "quick_reply" requires "payload" parameters',
+            );
+          }
+          if (c.sub_type === 'url' && param.type !== 'text') {
+            throw new Error('Button component with sub_type "url" requires "text" parameters');
+          }
+        }
+      } else if (c.sub_type !== undefined || c.index !== undefined) {
+        throw new Error(`Template component "${c.type}" must not specify button sub_type or index`);
+      }
+
+      const serializedParams = c.parameters.map(serializeTemplateParameter);
 
       return {
         type: c.type,
@@ -276,22 +472,45 @@ export function serializeMetaTemplatePayload(
       };
     });
   } else if (options.variables && Object.keys(options.variables).length > 0) {
-    // Convert variables record to ordered body component parameters
-    const keys = Object.keys(options.variables).sort((a, b) => {
-      const numA = Number(a);
-      const numB = Number(b);
-      const isNumA = !Number.isNaN(numA);
-      const isNumB = !Number.isNaN(numB);
-      if (isNumA && isNumB) return numA - numB;
-      if (isNumA) return -1;
-      if (isNumB) return 1;
-      return a.localeCompare(b);
-    });
+    const entries = Object.entries(options.variables);
+    let hasPositional = false;
+    let hasNamed = false;
 
-    const bodyParameters: MetaTextParameter[] = keys.map((k) => ({
-      type: 'text',
-      text: String(options.variables?.[k] ?? ''),
-    }));
+    for (const [key, val] of entries) {
+      assertNonEmptyParamString(val, `Template parameter "${key}"`);
+      if (META_POSITIONAL_KEY_REGEX.test(key)) {
+        hasPositional = true;
+      } else if (META_NAMED_PARAM_KEY_REGEX.test(key)) {
+        hasNamed = true;
+      } else {
+        throw new Error(
+          `Invalid template variable key "${key}": must be a positive integer ("1", "2", ...) or lowercase Meta parameter name (/^[a-z][a-z0-9_]*$/)`,
+        );
+      }
+    }
+
+    if (hasPositional && hasNamed) {
+      throw new Error(
+        'Cannot mix positional ("1", "2") and named template parameters in the same template',
+      );
+    }
+
+    const keys = entries
+      .map(([k]) => k)
+      .sort((a, b) => (hasPositional ? Number(a) - Number(b) : a.localeCompare(b)));
+
+    const bodyParameters: MetaTextParameter[] = keys.map((k) =>
+      hasNamed
+        ? {
+            type: 'text',
+            parameter_name: k,
+            text: options.variables![k]!,
+          }
+        : {
+            type: 'text',
+            text: options.variables![k]!,
+          },
+    );
 
     rawComponents = [
       {
