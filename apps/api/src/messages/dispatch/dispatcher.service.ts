@@ -4,6 +4,7 @@ import {
   DELIVERY_RECEIPTS_CAPABILITY,
   ERROR_CODES,
   RCS_MESSAGE_TYPES_CAPABILITY,
+  SMS_CONSTRAINTS,
   declaredDeliveryReceipts,
   rcsProviderSupports,
   type AuthPrincipal,
@@ -29,7 +30,11 @@ import {
   lockMessage,
   refreshMessageDeliveryState,
 } from '../delivery/delivery-writer';
-import { mapMessageForSubmission, resolveChannelCode } from './submission-mapping';
+import {
+  SMS_SEGMENT_CEILING,
+  mapMessageForSubmission,
+  resolveChannelCode,
+} from './submission-mapping';
 
 /** A PostgreSQL SQLSTATE: five digits or upper-case letters (for example 42501). */
 const SQLSTATE = /^[0-9A-Z]{5}$/;
@@ -170,8 +175,26 @@ export class DispatcherService {
     @Inject(DISPATCH_POOL) private readonly pool: Pool,
     private readonly providerStateStore: ProviderStateStore,
     private readonly executor: ProviderSubmissionExecutor,
+    /**
+     * `SMS_MAX_SEGMENTS` (D5/E); the dispatch re-check refuses a stored text above it. Required,
+     * with no default (Gemini review F-1): an unbound token fails dependency resolution at
+     * startup, and a value outside 1..10 fails construction, so the dispatcher can never run
+     * with a ceiling other than the validated configuration.
+     */
+    @Inject(SMS_SEGMENT_CEILING) private readonly smsMaxSegments: number,
     @Optional() private readonly metrics?: MetricsService,
-  ) {}
+  ) {
+    if (
+      typeof smsMaxSegments !== 'number' ||
+      !Number.isInteger(smsMaxSegments) ||
+      smsMaxSegments < 1 ||
+      smsMaxSegments > SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS
+    ) {
+      throw new Error(
+        `DispatcherService: the SMS segment ceiling must be an integer from 1 to ${SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS}`,
+      );
+    }
+  }
 
   /**
    * Claims up to `limit` available messages using `FOR UPDATE SKIP LOCKED`.
@@ -406,7 +429,7 @@ export class DispatcherService {
       // message that cannot be submitted fails here, with nothing to roll back.
       const channelCode = resolveChannelCode(message.channel_code);
       const mapping = channelCode
-        ? mapMessageForSubmission(channelCode, message.payload)
+        ? mapMessageForSubmission(channelCode, message.payload, this.smsMaxSegments)
         : ({
             ok: false,
             reason: `CHANNEL_UNSUPPORTED: ${message.channel_code ?? 'unknown'}`,

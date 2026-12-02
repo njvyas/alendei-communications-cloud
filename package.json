@@ -52,6 +52,7 @@
   "overrides": {
     "postcss": "^8.5.28",
     "body-parser": "^2.4.0",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "cross-spawn": "^7.1.0"
   }
 }
