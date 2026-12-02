@@ -210,6 +210,8 @@ export class AppConfigService {
   get sms() {
     return {
       templateVariableMaxLength: this.get('SMS_TEMPLATE_VARIABLE_MAX_LENGTH'),
+      /** Server segment ceiling, 1..10 (D5/E); 1 = single-part pilot. */
+      maxSegments: this.get('SMS_MAX_SEGMENTS'),
     } as const;
   }
 

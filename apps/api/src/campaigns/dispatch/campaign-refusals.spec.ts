@@ -30,6 +30,8 @@ describe('Phase 8B-3b: campaign refusal mapping', () => {
     '23503',
     '42501',
     'SMS_DLT_TEMPLATE_MISMATCH',
+    // D5/E single-part pilot (SP-7): a multipart render fails the recipient.
+    ERROR_CODES.SMS_MULTIPART_NOT_ALLOWED,
   ])('%s fails the recipient', (code) => {
     expect(campaignRefusal(code)).toEqual({ kind: 'fail', code });
   });
