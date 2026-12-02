@@ -108,20 +108,30 @@ export function isIngressPath(url: string | undefined | null): boolean {
 const WEBHOOK_SEGMENT = /(?:^|\/)webhooks?(?:\/|$)/;
 
 /**
+ * Decoding rounds before a path is treated as undecodable (Gemini review F-01). Each round
+ * peels one layer of percent-encoding; 16 is far beyond what a router or proxy applies.
+ */
+export const MAX_DECODE_ROUNDS = 16;
+/** What an undecodable path normalises to: ingress-like, so it is always redacted. */
+const UNDECODABLE_PATH = '/webhooks/__undecodable__';
+
+/**
  * Percent-decodes every well-formed `%XX` escape, repeatedly (double encoding), leaving a
  * malformed escape as it is. Never throws (unlike `decodeURIComponent`), so no input can make
  * a URL skip recognition.
  */
 function decodeLoosely(path: string): string {
   let current = path;
-  for (let round = 0; round < 4; round += 1) {
+  for (let round = 0; round < MAX_DECODE_ROUNDS; round += 1) {
     const next = current.replace(/%([0-9a-f]{2})/gi, (_escape, hex: string) =>
       String.fromCharCode(parseInt(hex, 16)),
     );
     if (next === current) return current;
     current = next;
   }
-  return current;
+  // Gemini review F-01: still changing after the bound — an encoding nested deeper than any
+  // router or proxy decodes. Fail closed: recognise it as ingress-like, so it is redacted.
+  return UNDECODABLE_PATH;
 }
 
 /**

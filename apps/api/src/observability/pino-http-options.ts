@@ -125,11 +125,20 @@ interface SerializedRequest {
  * template and `params` and `query` are dropped.
  */
 export function serializeRequest(req: SerializedRequest): Record<string, unknown> {
-  const ingress = isIngressUrl(req.url);
+  // Gemini review F-02: decide on every URL the request is known by — the serialized `url`
+  // (pino-std-serializers already prefers `originalUrl`) and the raw request's `originalUrl` and
+  // `url` — so a router that rewrites `req.url` can never turn an ingress request into a logged
+  // raw path, whatever the serializer library does.
+  const raw = (req as { raw?: { originalUrl?: unknown; url?: unknown } }).raw;
+  const candidates = [req.url, raw?.originalUrl, raw?.url].filter(
+    (u): u is string => typeof u === 'string',
+  );
+  const ingressUrl = candidates.find((u) => isIngressUrl(u));
+  const ingress = ingressUrl !== undefined;
   return {
     id: req.id,
     method: req.method,
-    url: ingress ? redactIngressPath(req.url) : req.url,
+    url: ingress ? redactIngressPath(ingressUrl) : req.url,
     ...(ingress ? {} : { query: req.query, params: req.params }),
     headers: allowListedHeaders(
       req.headers,
