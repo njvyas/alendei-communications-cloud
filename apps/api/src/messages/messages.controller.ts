@@ -45,7 +45,7 @@ export class MessagesController {
   @ApiOperation({
     summary: 'Send a message',
     description:
-      'While billing enforcement is enabled (Phase 7 PR 7-4), funds are reserved atomically with the message, after every other check: `402 BILLING_INSUFFICIENT_FUNDS`, `422 BILLING_PRICE_NOT_CONFIGURED`, `422 BILLING_ACCOUNT_NOT_CONFIGURED`, `403 BILLING_ACCOUNT_FROZEN` and `503 BILLING_BUSY` (retryable) refuse the request and nothing is created.',
+      'While billing enforcement is enabled (Phase 7 PR 7-4), funds are reserved atomically with the message, after every other check: `402 BILLING_INSUFFICIENT_FUNDS`, `422 BILLING_PRICE_NOT_CONFIGURED`, `422 BILLING_ACCOUNT_NOT_CONFIGURED`, `403 BILLING_ACCOUNT_FROZEN` and `503 BILLING_BUSY` (retryable) refuse the request and nothing is created. SMS text is limited to the deployment segment ceiling (`SMS_MAX_SEGMENTS`, 1–10): when the ceiling is 1 (single-part pilot) a rendered text needing more than one segment is `422 SMS_MULTIPART_NOT_ALLOWED`; above a higher ceiling (or a lower `payload.maxSegments`) it is `422 SMS_MAX_SEGMENTS_EXCEEDED`. Either refusal is decided after the template is rendered and before anything is created, reserved or recorded under the idempotency key.',
   })
   @ApiData(QueuedMessageSchema, { status: 202 })
   @ApiErrors(400, 401, 402, 403, 404, 409, 422, 429, 503)

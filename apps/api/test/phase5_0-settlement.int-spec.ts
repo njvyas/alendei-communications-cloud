@@ -22,6 +22,7 @@ import { DISPATCH_POOL } from '../src/database/database.tokens';
 import { CredentialService } from '../src/iam/credential.service';
 import { applyDeliveryEvent, lockMessage } from '../src/messages/delivery/delivery-writer';
 import { DispatcherService } from '../src/messages/dispatch/dispatcher.service';
+import { SMS_SEGMENT_CEILING } from '../src/messages/dispatch/submission-mapping';
 import { ProviderSubmissionExecutor } from '../src/provider-adapters/submission-executor';
 import { ProviderStateStore } from '../src/providers/provider-state.store';
 import {
@@ -57,7 +58,7 @@ describe('Phase 5.0 settlement — delivery axis, held receipts, lock order (PR-
         return executor.execute(...args);
       },
     } as unknown as ProviderSubmissionExecutor;
-    return new DispatcherService(dispatchPool, stateStore, wrapped);
+    return new DispatcherService(dispatchPool, stateStore, wrapped, h.app.get(SMS_SEGMENT_CEILING));
   }
 
   beforeAll(async () => {
