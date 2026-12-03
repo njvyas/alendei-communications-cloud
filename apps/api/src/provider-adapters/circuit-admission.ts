@@ -385,6 +385,13 @@ export class CircuitAdmissions {
     if (result?.outcome !== 'rejected' || result.failure?.origin !== 'local') {
       throw new CircuitAdmissionRequired('a refusal must be a local rejection');
     }
+    // Review R9-F3: the refusal answers this admission's own submission.
+    if (
+      result.submissionId !== record.submissionId ||
+      result.correlationId !== record.correlationId
+    ) {
+      throw new CircuitAdmissionRequired('a refusal must answer the redeemed submission');
+    }
     record.result = deepFrozenCopy(result);
     record.state = 'settled';
     return mintSettled(record);

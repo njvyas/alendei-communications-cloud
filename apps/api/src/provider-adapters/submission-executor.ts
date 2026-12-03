@@ -95,8 +95,14 @@ export class ProviderSubmissionExecutor {
     this.#redeemer = admissions.claimRedeemer();
     this.#registry = new ProviderAdapterRegistry(adapters);
     this.#metrics = metrics;
+    // Configured entries must be full E.164 with `+` (review R9-F4): a national number
+    // without its country code is never taken as permitted. The configuration schema already
+    // refuses one at start-up; this is the executor's own check.
     this.#permittedRealRecipients = new Set(
-      (options.permittedRealRecipients ?? []).map(recipientDigits).filter((d) => d !== null),
+      (options.permittedRealRecipients ?? [])
+        .filter((entry) => typeof entry === 'string' && entry.trim().startsWith('+'))
+        .map(recipientDigits)
+        .filter((d) => d !== null),
     );
   }
 

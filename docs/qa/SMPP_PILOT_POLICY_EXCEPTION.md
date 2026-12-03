@@ -35,13 +35,14 @@ The pilot does **not**:
 | Volume | At most 50 submissions in the pilot window | Operational control (plan §6). Throughput is capped by the profile's `throughputPerSecond` |
 | Content | Synthetic test text that matches the approved template; no customer data, no links unless the template includes them | Operational control |
 | Delivery status | ACC's trusted delivery status is **not** set from SMPP receipts | No receipt path to the delivery writer exists (R-3(b); `runtime-config.ts` refuses `receipts`). Receipts are logged as `evidence: 'smpp_receipt_informational'` only |
-| Environment | QA host only | `SMPP_ADAPTER_ENABLED` and a non-empty recipient list are refused at startup when `NODE_ENV=production` (`env.schema.ts`) |
+| Environment | QA host only | **Per-host configuration only.** `SMPP_ADAPTER_ENABLED` defaults to `false` and an empty `REAL_PROVIDER_PERMITTED_RECIPIENTS` refuses every real-provider send, so a host that does not set both is inert. The code refusal applies only when `APP_ENV=production`. Every release host currently runs `APP_ENV=staging` (`deploy/release.env.example`, until a non-env secrets backend exists), so **that refusal does not by itself distinguish QA from any other release host**. The activation record must show both settings are absent on every non-QA host |
 
 ## 3. Preconditions for approval
 
 Each item needs evidence in the pilot folder before the CTO decides.
 
-1. **Code**
+1. **Code and configuration**
+   - Confirm that `SMPP_ADAPTER_ENABLED` and `REAL_PROVIDER_PERMITTED_RECIPIENTS` are absent on every release host other than QA (§2, Environment).
    - The remediation PR is reviewed independently, has green CI on its exact head and is merged with CTO approval.
    - The release containing it is deployed to QA under a separate deployment authorisation.
 2. **Security re-review (ADR-014).** The ADR-014 threat model requires a re-review before any real provider is connected. That re-review must be completed and recorded.
@@ -62,15 +63,15 @@ Each item needs evidence in the pilot folder before the CTO decides.
 Each step is performed by the authorised operator and witnessed by a second person. The record holds key names and checksums only.
 
 1. Record the QA release, `release.env` checksum and container state (before image).
-2. Place the KEK in its separate root-only env file under the reference named by `PROVIDER_CREDENTIAL_KEK_REF`.
+2. Place the KEK in its separate env file under the reference named by `PROVIDER_CREDENTIAL_KEK_REF`. The file is owned by root with mode `0400` on the host. It is supplied to the API container's environment only, and is not copied with `release.env`.
 3. Seal the credential from stdin and place the envelope under the profile's `credentialRef`.
-4. Write the one-provider runtime document. Set `SMPP_PROFILE_FILE` to its absolute path; the file is root-readable.
+4. Write the one-provider runtime document. Set `SMPP_PROFILE_FILE` to its absolute path inside the API container. Least privilege: the file is owned by root and readable only by the container's service user (for example mode `0440` with that user's group). It is never world-readable, and the worker does not run as root to read it. The document holds no secret, only references.
 5. Set `REAL_PROVIDER_PERMITTED_RECIPIENTS` to the allow-listed handsets and `SMPP_ADAPTER_ENABLED=true`.
 6. Assign the pilot provider to the one test organisation only.
 7. Restart the dispatch worker, then confirm:
    - one `smpp session bound` log line;
    - no credential, host or recipient appears in any log.
-8. Send one submission to a non-listed number. Expect a local `INVALID_RECIPIENT` and no provider traffic.
+8. Send one submission to an **unlisted company-owned test handset**, never a customer or personal number, in case the allow-list were misconfigured. Expect a local `INVALID_RECIPIENT`, no provider traffic and no message on that handset.
 9. Run the test cases in the pilot plan (audit report Addendum A).
 
 ## 5. Rollback (any time; mandatory at expiry or on any stop condition)
@@ -89,6 +90,8 @@ Each step is performed by the authorised operator and witnessed by a second pers
 - expiry.
 
 ## 6. Residual risks accepted by this exception
+
+- **Host scoping.** QA-only use rests on per-host configuration (see §2, Environment). The `APP_ENV=production` refusal is not a host boundary while release hosts run `staging`.
 
 - **KEK custody.** Under the `env` backend, the KEK and the envelope sit on the same host. A host compromise discloses the credential (`docs/PROVIDER_CREDENTIAL_SEALING.md` §3).
 - **Organisation scoping.** It relies on provider assignment, an operational control. The recipient allow-list is the code-enforced backstop.

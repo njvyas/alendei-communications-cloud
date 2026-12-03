@@ -447,6 +447,18 @@ describe('refusing: a local rejection settles an admission no adapter was author
     expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
   });
 
+  it('cannot settle with a result for another submission (review R9-F3)', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission('s-1'));
+    expect(() => l.redeemer.refuse(redemption, refusal(submission('s-2')))).toThrow(
+      'a refusal must answer the redeemed submission',
+    );
+    expect(() => l.redeemer.refuse(redemption, { ...refusal(), correlationId: 'other' })).toThrow(
+      'a refusal must answer the redeemed submission',
+    );
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
   it("another ledger's redemption is refused", () => {
     const one = ledger();
     const two = ledger();

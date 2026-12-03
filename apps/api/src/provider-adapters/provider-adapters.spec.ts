@@ -736,6 +736,8 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
     ['not on the list', [PERMITTED], '+919000000002'],
     ['with no list at all (fail closed)', [], PERMITTED],
     ['not an E.164 number', [PERMITTED], 'simulator:test-recipient'],
+    // Review R9-F4: a configured entry without `+` is never taken as permitted.
+    ['permitted only by an entry without +', [PERMITTED.slice(1)], PERMITTED],
   ])(
     'a recipient %s is refused INVALID_RECIPIENT (local); the adapter is never called',
     async (_n, permitted, recipient) => {
@@ -771,11 +773,20 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
     expect(settled.result.outcome).toBe('accepted');
   });
 
-  it('a refused submission is settled once and can be recorded like any other', async () => {
-    const { executor, admit, ledger } = realRig([]);
-    void ledger;
-    const settled = await executor.execute(admit({ adapterKey: 'smpp' }), submission());
-    expect(Object.isFrozen(settled.result)).toBe(true);
+  it('a refused submission is settled once and recorded once, like any other (review R9-F1)', async () => {
+    const { executor, admit, issuer, calls } = realRig([]);
+    const admission = admit({ adapterKey: 'smpp' });
+    const settled = await executor.execute(admission, submission());
+    expect(issuer.takeForRecording(settled)).toMatchObject({
+      providerId: PROVIDER,
+      result: { outcome: 'rejected', failure: { category: 'INVALID_RECIPIENT', origin: 'local' } },
+    });
+    expect(() => issuer.takeForRecording(settled)).toThrow('settled submission already recorded');
+    // The admission is spent: it cannot be redeemed again for a second attempt.
+    await expect(executor.execute(admission, submission())).rejects.toBeInstanceOf(
+      CircuitAdmissionRequired,
+    );
+    expect(calls).toEqual([]);
   });
 });
 
