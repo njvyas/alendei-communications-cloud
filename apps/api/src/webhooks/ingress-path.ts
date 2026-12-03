@@ -41,6 +41,17 @@ const INGRESS_ROUTE = /\/webhooks\/providers\/[^/?#]+\/?(?:[?#].*)?$/i;
 /** Exactly the header-form route: no key segment, an optional trailing slash, an optional query. */
 const INGRESS_HEADER_ROUTE = /\/webhooks\/providers\/?(?:[?#].*)?$/i;
 
+/**
+ * The path of `url`: its query string and fragment dropped. Every ROUTING and LABELLING decision
+ * (which form, which body handling, which template) uses this, because the route patterns below
+ * allow an optional query and would otherwise also match text inside one (WR-1:
+ * `/api/v1/contacts?next=/webhooks/providers`). Redaction still tests the full URL, so it can
+ * only over-redact.
+ */
+export function requestPathOnly(url: string): string {
+  return url.split(/[?#]/, 1)[0]!;
+}
+
 /** Whether `url` is exactly the header-form ingress route (`…/webhooks/providers`). */
 export function isIngressHeaderRoute(url: string | undefined | null): boolean {
   return typeof url === 'string' && INGRESS_HEADER_ROUTE.test(url);
@@ -101,8 +112,11 @@ export function isIngressUrl(url: string | undefined | null): boolean {
  */
 export function redactIngressPath<T extends string | undefined | null>(url: T): T {
   if (typeof url !== 'string' || !isIngressUrl(url)) return url;
-  const path = url.split(/[?#]/, 1)[0]!;
-  if (isIngressHeaderRoute(url)) return path as T;
+  const path = requestPathOnly(url);
+  // WR-1 (review of e0d228c, F-1): the form is decided on the path. On the full URL, a URL-form
+  // request whose query ends in `/webhooks/providers` looked like the header form and its path —
+  // key included — was returned unredacted.
+  if (isIngressHeaderRoute(path)) return path as T;
   return path.replace(INGRESS_PATH, `$1${INGRESS_KEY_PLACEHOLDER}`) as T;
 }
 
@@ -133,7 +147,8 @@ export function redactIngressSpan(
 ): void {
   if (!isIngressUrl(request.url)) return;
   const redacted = redactIngressPath(request.url!);
-  const template = isIngressHeaderRoute(request.url)
+  // WR-1: the form is decided on the path, never on text inside the query string.
+  const template = isIngressHeaderRoute(requestPathOnly(request.url!))
     ? INGRESS_HEADER_ROUTE_TEMPLATE
     : INGRESS_ROUTE_TEMPLATE;
   for (const attribute of URL_ATTRIBUTES) {
