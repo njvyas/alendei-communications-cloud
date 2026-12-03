@@ -192,15 +192,15 @@ describe('SmppSession (scripted connector)', () => {
     const { session, connections } = setup({ responseTimeoutMs: 1_000 });
     session.start();
     await tick(20);
-    const c = connections[0]!;
+    const c: SmppConnection = connections[0]!;
     const original = c.submitSm.bind(c);
-    c.submitSm = (_part: SmppSubmitSm, budget: number) => {
+    c.submitSm = (part: SmppSubmitSm, budget: number) => {
       budgets.push(budget);
-      return original();
+      return original(part, budget);
     };
     const pending = session.submit(PART, performance.now() + SMPP_MIN_SUBMIT_RESPONSE_MS + 100);
     await tick(5);
-    c.submits[0]!({ kind: 'response', commandStatus: 0, messageId: 'z' });
+    connections[0]!.submits[0]!({ kind: 'response', commandStatus: 0, messageId: 'z' });
     await pending;
     expect(budgets).toHaveLength(1);
     expect(budgets[0]!).toBeGreaterThanOrEqual(SMPP_MIN_SUBMIT_RESPONSE_MS);
