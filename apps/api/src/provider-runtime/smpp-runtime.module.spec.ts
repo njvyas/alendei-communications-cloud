@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -152,7 +152,9 @@ describe('buildSmppRuntime (R-2)', () => {
       writeFileSync(
         kekFile,
         `ACC_SMPP_TEST_KEK=${k2.kid}:${k2.key.toString('hex')}\nACC_SMPP_TEST_KEK_PREV=${k1.kid}:${k1.key.toString('hex')}\n`,
+        { mode: 0o600 },
       );
+      chmodSync(kekFile, 0o600);
 
       // Plane A (`secrets`) holds ONLY the sealed ciphertext envelope, NOT the KEK!
       let currentEnvelope = sealProviderCredential(k1, BIND_REF, bindSecret);
@@ -179,7 +181,9 @@ describe('buildSmppRuntime (R-2)', () => {
       writeFileSync(
         kekFile,
         `ACC_SMPP_TEST_KEK=${k3.kid}:${k3.key.toString('base64url')}\nACC_SMPP_TEST_KEK_PREV=${k2.kid}:${k2.key.toString('hex')}\n`,
+        { mode: 0o600 },
       );
+      chmodSync(kekFile, 0o600);
       currentEnvelope = sealProviderCredential(k3, BIND_REF, rotatedSecret);
       runtime.bindSecrets.invalidate(BIND_REF);
       (runtime.bindSecrets as { invalidateAll?: () => void }).invalidateAll?.();

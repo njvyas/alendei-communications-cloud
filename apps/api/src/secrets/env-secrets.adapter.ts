@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 
 import { Injectable, Optional } from '@nestjs/common';
 
@@ -157,14 +157,19 @@ export class EnvFileSecretsAdapter implements SecretsPort {
   }
 
   #loadEntries(): ReadonlyMap<string, string> {
-    let size: number;
+    let stat: ReturnType<typeof lstatSync>;
     try {
-      const stat = statSync(this.filePath);
-      if (!stat.isFile()) throw new Error('not a file');
-      size = stat.size;
+      stat = lstatSync(this.filePath);
     } catch {
       throw new Error('KEK secret file cannot be read as a regular file');
     }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error('KEK secret file must be a regular non-symlink file');
+    }
+    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+      throw new Error('KEK secret file permissions must disallow group and world access');
+    }
+    const size = stat.size;
     if (size > KEK_FILE_MAX_BYTES) {
       throw new Error(`KEK secret file must be at most ${KEK_FILE_MAX_BYTES} bytes`);
     }

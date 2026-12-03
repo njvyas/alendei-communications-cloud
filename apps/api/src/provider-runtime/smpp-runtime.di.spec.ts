@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -208,7 +208,9 @@ describe('SMPP runtime wiring through Nest DI (R-2, R-8; review R2-F2)', () => {
     writeFileSync(
       kekFile,
       `ACC_SMPP_DI_TEST_KEK=${kek.kid}:${kek.key.toString('hex')}\nACC_SMPP_DI_TEST_PREV_KEK=${prevKek.kid}:${prevKek.key.toString('hex')}\n`,
+      { mode: 0o600 },
     );
+    chmodSync(kekFile, 0o600);
     writeFileSync(
       profileFile,
       JSON.stringify({
