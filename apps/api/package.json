@@ -22,6 +22,7 @@
     "user:activate": "tsx src/cli/activate-user.ts",
     "platform:support": "tsx src/cli/platform-support.ts",
     "automation:control": "tsx src/cli/automation-control.ts",
+    "provider-credential:seal": "tsx src/cli/provider-credential-seal.ts",
     "fixture:dev": "tsc -b tsconfig.json && node dist/cli/dev-fixture.js",
     "fixture:providers": "tsc -b tsconfig.json && node dist/cli/provider-fixture.js"
   },

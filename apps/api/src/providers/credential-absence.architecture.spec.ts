@@ -69,6 +69,9 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/auth/jwt.service.ts', // the JWT signing secret
       'apps/api/src/cli/bootstrap.ts', // the bootstrap administrator password
       'apps/api/src/cli/dev-fixture/environment.ts', // the dev/test fixture passwords
+      // R-1 (03-Dec-2026): the operator's sealing command resolves the provider credential
+      // key-encryption key (deployment plane); it reads the credential from stdin, never stores it.
+      'apps/api/src/cli/provider-credential-seal.ts',
       'apps/api/src/common/http/http.module.ts', // the cursor-signing key
       // Phase 5.0 PR-C: the ingress-key pepper (OD-6) and the simulator's NON-PRODUCTION
       // receipt-signing key (spec §E.4) — deployment plane, not provider credentials.
@@ -88,6 +91,8 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/cli/bootstrap.ts: secrets.resolve(passwordRef)',
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(operatorRef)',
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(userRef)',
+      // R-1: the sealing command resolves the key-encryption key only (deployment plane).
+      'apps/api/src/cli/provider-credential-seal.ts: secrets.resolve(kekReference)',
       'apps/api/src/common/http/http.module.ts: secrets.resolve(config.secrets.jwtSecretRef)',
       // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
       // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
@@ -191,12 +196,20 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       files
         .filter((f) => /provider_?credentials?|providerCredentials?/i.test(f.text))
         .map((f) => f.rel),
-    ).toEqual([
-      // SMS R1 W1-6/W1-7 (owner item 4): resolution of a provider credential REFERENCE inside
-      // the secrets module (M2-AR-2, -4, -5). No table, column or stored value: the migration
-      // check below still forbids `provider_credentials` in every migration.
-      'apps/api/src/secrets/provider-credential.ts',
-    ]);
+    ).toEqual(
+      [
+        // SMS R1 W1-6/W1-7 (owner item 4): resolution of a provider credential REFERENCE inside
+        // the secrets module (M2-AR-2, -4, -5). No table, column or stored value: the migration
+        // check below still forbids `provider_credentials` in every migration.
+        'apps/api/src/secrets/provider-credential.ts',
+        // R-1 (CTO authorisation 03-Dec-2026): sealing of a provider credential (AES-256-GCM
+        // envelope bound to its reference), inside the secrets module. Pure: no table, column,
+        // stored value or I/O; the envelope itself lives in the secrets backend.
+        'apps/api/src/secrets/provider-credential-seal.ts',
+        // R-1: the operator's sealing command (stdin in, envelope out; nothing stored).
+        'apps/api/src/cli/provider-credential-seal.ts',
+      ].sort(),
+    );
     const dir = join(ROOT, 'packages/db/migrations');
     const migrations = readdirSync(dir)
       .filter((n) => /^\d{4}_.*\.sql$/.test(n))

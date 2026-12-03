@@ -12,6 +12,7 @@ import {
 
 import { FakeSmsc } from './test/fake-smsc';
 import { ProviderCredentialCache } from '../../secrets/provider-credential';
+import { sealProviderCredential } from '../../secrets/provider-credential-seal';
 import type { SecretsPort } from '../../secrets/secrets.port';
 import { CircuitAdmissions, CircuitAdmissionRequired } from '../circuit-admission';
 import { signHttpReceipt } from '../http-receipt/http-receipt';
@@ -50,6 +51,21 @@ const PROVIDER_SAR = '01900000-0000-7000-8000-0000000000a2';
 const PROVIDER_PAYLOAD = '01900000-0000-7000-8000-0000000000a3';
 const PROVIDER_NO_RECEIPTS = '01900000-0000-7000-8000-0000000000a4';
 const BIND_REF = 'env:SMPP_AM1_BIND_REF';
+// R-1: the bind credential is stored sealed; the key-encryption key is generated per run.
+const KEK = randomBytes(32);
+const KEK_REF = 'env:SMPP_AM1_KEK_REF';
+/** A secrets port holding `value` sealed under `ref`, and the key-encryption key. */
+function sealedResolve(ref: string, value: string, onResolve?: (reference: string) => void) {
+  const envelope = sealProviderCredential(KEK, ref, value);
+  return async (reference: string): Promise<string> => {
+    if (reference === KEK_REF) return KEK.toString('base64');
+    onResolve?.(reference);
+    if (reference !== ref) throw new Error('unknown reference');
+    return envelope;
+  };
+}
+const credentialCache = (secrets: SecretsPort) =>
+  new ProviderCredentialCache(secrets, { now: () => performance.now(), kekReference: KEK_REF });
 const RECIPIENT = '+919000000001';
 const DLT = {
   entityId: '1101000000000000001',
@@ -148,11 +164,8 @@ async function harness(): Promise<Harness> {
   const secretResolutions: string[] = [];
   const secrets: SecretsPort = {
     backend: 'env',
-    resolve: async (reference) => {
-      secretResolutions.push(reference);
-      if (reference !== BIND_REF) throw new Error('unknown reference');
-      return bindSecret;
-    },
+    // Records bind-credential resolutions (the key-encryption key is not counted).
+    resolve: sealedResolve(BIND_REF, bindSecret, (reference) => secretResolutions.push(reference)),
   };
   const logs: SmppSessionEvent[] = [];
   const timeline: Harness['timeline'] = [];
@@ -170,7 +183,7 @@ async function harness(): Promise<Harness> {
   ]);
   const adapter = new SmppAdapter({
     providers,
-    bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+    bindSecrets: credentialCache(secrets),
     receiptKeys: async () => [receiptKey],
     random: () => 0.5,
     log: (e) => {
@@ -259,6 +272,8 @@ function assertRedacted(h: Harness, texts: readonly string[]): void {
     binds: h.fake.binds,
   });
   expect(observable).not.toContain(h.bindSecret);
+  expect(observable).not.toContain(KEK.toString('base64'));
+  expect(observable).not.toContain('accpc1.');
   expect(observable).not.toContain(h.receiptKey.toString('hex'));
   expect(observable).not.toContain('919000000001');
   for (const t of texts) expect(observable).not.toContain(t);
@@ -689,10 +704,10 @@ describe('AM-1: bind credential handling', () => {
     const tooLong = randomBytes(8).toString('hex'); // 16 characters: over the SMPP maximum of 8
     const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret: tooLong });
     const logs: SmppSessionEvent[] = [];
-    const secrets: SecretsPort = { backend: 'env', resolve: async () => tooLong };
+    const secrets: SecretsPort = { backend: 'env', resolve: sealedResolve(BIND_REF, tooLong) };
     const adapter = new SmppAdapter({
       providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
-      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      bindSecrets: credentialCache(secrets),
       receiptKeys: async () => [],
       log: (e) => logs.push(e),
     });
@@ -716,7 +731,7 @@ describe('AM-1: bind credential handling', () => {
     };
     const adapter = new SmppAdapter({
       providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
-      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      bindSecrets: credentialCache(secrets),
       receiptKeys: async () => [],
       log: (e) => logs.push(e),
     });
@@ -749,13 +764,13 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
   async function setup() {
     const bindSecret = randomBytes(4).toString('hex');
     const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
-    const secrets: SecretsPort = { backend: 'env', resolve: async () => bindSecret };
+    const secrets: SecretsPort = { backend: 'env', resolve: sealedResolve(BIND_REF, bindSecret) };
     const adapter = new SmppAdapter({
       providers: new Map([
         [PROVIDER, { smpp: smppProfile(fake.port) }],
         [PROVIDER_SAR, { smpp: smppProfile(fake.port, { concatenation: 'sar' }) }],
       ]),
-      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      bindSecrets: credentialCache(secrets),
       receiptKeys: async () => [],
     });
     const ledger = new CircuitAdmissions(new RealSubmissionTimer());
