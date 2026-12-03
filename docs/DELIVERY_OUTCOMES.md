@@ -47,7 +47,7 @@ Excluded from the customer OpenAPI document. Two forms of **one** route, one pip
 | Error bodies | uniform, path-free 401/404/413/415; the middleware answers non-POST, extra-segment and encoded or doubled-slash variant requests itself, and on any ingress-like URL the exception filter replaces a framework exception's message (Nest's "Cannot POST <path>") with a fixed one and logs the route as a template (G-5) |
 | Database | only the peppered hash (`providers.webhook_ingress_key_hash`); `webhook_events` holds a redacted normalised envelope, never headers |
 | Audit | rotation/enable/disable and the simulator trigger are audited without the key or its hash |
-| Reverse proxy | `deploy/nginx/acc-webhook-ingress-redaction.conf`: the redacted format is the server-level default and the server-level error log stays at `error`, so requests rejected before location selection (400, 414) are redacted too (G-4); the two ingress locations match case-insensitively, log a constant template and keep their error log at `crit`; any other `/webhooks` path or still-encoded URI is refused (404) and logged as `[redacted-ingress]` (G-5); nginx forwards the header unchanged and never logs request headers. Proven by `deploy/nginx/verify-webhook-redaction.sh` (cases P-1..P-10; `ACC_OD19_NEGATIVE_CONTROL=1` is the negative control N-1) |
+| Reverse proxy | `deploy/nginx/acc-webhook-ingress-redaction.conf`: the redacted format is the server-level default and the server-level error log stays at `error`, so requests rejected before location selection (400, 414) are redacted too (G-4); the two ingress locations match case-insensitively, log a constant template and keep their error log at `crit`; any other `/webhooks` path, still-encoded URI or URI with a backslash (WR-2) is refused (404) and logged as `[redacted-ingress]` (G-5); nginx forwards the header unchanged and never logs request headers. Proven by `deploy/nginx/verify-webhook-redaction.sh` (cases P-1..P-11, P-11 = backslash spellings (WR-2); `ACC_OD19_NEGATIVE_CONTROL=1` is the negative control N-1) |
 | Hops in front of the proxy | **not controlled by this repository** (G-7): a load balancer, CDN or WAF in front of nginx keeps its own URL logs. Covered by acceptance criterion AC-4 (§3a) |
 
 ## 3. Enablement prerequisites (per environment; each step separately authorised)
@@ -69,7 +69,7 @@ From the webhook log-redaction design (O-19, remediation G-1..G-7, 29-Nov-2026).
 
 | # | Criterion |
 |---|---|
-| AC-1 | The proxy and application redaction is merged; `verify-webhook-redaction.sh` (P-1..P-10, and N-1 failing) and the unit suites above pass — the nginx script in CI or as a recorded pre-merge step |
+| AC-1 | The proxy and application redaction is merged; `verify-webhook-redaction.sh` (P-1..P-11, and N-1 failing) and the unit suites above pass — the nginx script in CI or as a recorded pre-merge step |
 | AC-2 | The QA runbook and the shipped `.conf` use the same server-level directives and location rules (`log-redaction.architecture.spec.ts` checks it) |
 | AC-3 | **Per environment:** the operator installs the proxy configuration and runs the full probe set through the real endpoint; evidence: access-log lines showing only the templates, and zero matches for every probe value across all proxy log files and the API logs (and trace queries where tracing is exported) |
 | AC-4 | **Proxy-hop inventory (G-7):** every hop in front of the proxy (load balancer, CDN, WAF, API gateway, another reverse proxy) is listed with whether it logs request URLs and headers, its retention and who can read it. The URL form is either proven unlogged on every hop or not used through it (header form only). If the production proxy is not nginx, an equivalent configuration and an equivalent harness for that product exist first |
@@ -149,7 +149,7 @@ All database suites run on a disposable clone through `scripts/with-db-clone.mjs
 | unit `ingress-header-form.spec.ts`, `ingress-redaction.spec.ts` | credential-form rules, log redaction with the real pino options, no header capture in tracing, the trigger's fixed loopback destination |
 | unit `ingress-log-sentinels.spec.ts` | a real Nest application (real pino options, middleware, controller, ingress service, exception filter, metrics): 11 request shapes × 10 outcomes; no key, header key, signature, bearer, MSISDN, message text, signing key or client IP in any log line, response body, span or metric; header allow-list, fixed URL templates, no body or stack |
 | unit `log-redaction.architecture.spec.ts` | pins: nginx `log_format` variables, server-level directives, runbook ↔ shipped configuration parity (AC-2), the header allow-lists and the redact list |
-| `deploy/nginx/verify-webhook-redaction.sh` | P-1..P-10: proxy logs carry no sentinel for either form, query strings, case/encoded/doubled-slash variants, a dead upstream, early rejections (400, 414); the header reaches the upstream; other routes keep their path; N-1 must fail |
+| `deploy/nginx/verify-webhook-redaction.sh` | P-1..P-11: proxy logs carry no sentinel for either form, query strings, case/encoded/doubled-slash/backslash variants, a dead upstream, early rejections (400, 414); the header reaches the upstream; other routes keep their path; N-1 must fail |
 
 ## 7. Simulator-only verification vs real-provider behaviour
 

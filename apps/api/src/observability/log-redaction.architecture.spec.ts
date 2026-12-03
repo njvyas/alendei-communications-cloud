@@ -118,6 +118,17 @@ describe('nginx log formats never record request input (design §4.3)', () => {
     ).filter((line) => line.startsWith('error_log'));
     expect(crit).toEqual(Array(3).fill('error_log  /var/log/nginx/error.log crit;'));
   });
+
+  it('WR-2: backslash spellings are refused by the catch-all location and masked by the map', () => {
+    // nginx does not treat `\` as a path separator; `%5C` decodes to `\` in `$uri`. Behaviour is
+    // proven by verify-webhook-redaction.sh P-11; this pins the two rules it depends on.
+    const conf = readFileSync(SHIPPED, 'utf8');
+    const catchAll = directives(shippedBlock(conf, 'acc-od19-ingress-locations')).filter((line) =>
+      line.startsWith('location ~* ^/api/(?:.*/)?'),
+    );
+    expect(catchAll).toEqual(['location ~* ^/api/(?:.*/)?(?:webhooks?(?:/|$)|.*%|.*\\x5c) {']);
+    expect(conf).toContain('"~^[^?# ]*\\x5c"');
+  });
 });
 
 describe('AC-2: the QA runbook installs the shipped rules (G-2)', () => {

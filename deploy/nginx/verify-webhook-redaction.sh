@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# OD-19 verification (remediation G-1..G-7, cases P-1..P-10 and N-1 of the webhook redaction
+# OD-19 verification (remediation G-1..G-7, cases P-1..P-11 and N-1 of the webhook redaction
 # design): runs the shipped redaction config in a throwaway nginx container and proves that no
 # access-log or error-log line carries an ingress key — in the URL form or the header form,
-# with a query string, in an upper-case, percent-encoded or doubled-slash variant, or on a
+# with a query string, in an upper-case, percent-encoded, doubled-slash or backslash variant, or on a
 # request nginx rejects before it selects a location (header too large, URI too long) — nor
 # any other sentinel (a signature header, a bearer token, an MSISDN and message text in the
 # body); that the header form reaches the upstream with its header intact; and that other
@@ -32,6 +32,7 @@ rnd() { openssl rand -hex "$1"; }
 K1="od19k1-$(rnd 12)"; K2="od19k2-$(rnd 12)"; K4="od19k4-$(rnd 12)"; K5="od19k5-$(rnd 12)"
 K6A="od19k6a-$(rnd 12)"; K6B="od19k6b-$(rnd 12)"; K6C="od19k6c-$(rnd 12)"; K6D="od19k6d-$(rnd 12)"
 K7="od19k7-$(rnd 12)"; K8="od19k8-$(rnd 12)"
+K11A="od19k11a-$(rnd 12)"; K11B="od19k11b-$(rnd 12)"; K11C="od19k11c-$(rnd 12)"; K11D="od19k11d-$(rnd 12)"
 HKEY="od19h-$(rnd 16)"           # header-form key (P-3)
 HKEY4="od19h4-$(rnd 16)"         # header-form key against the dead upstream (P-4)
 SIG="od19sig-$(rnd 16)"          # signature header value
@@ -113,6 +114,14 @@ c7=$(code -H "X-Pad: $PAD" "$BASE/api/v1/webhooks/providers/$K7")               
 c8=$(code "$BASE/api/v1/webhooks/providers/$K8?pad=$PAD")                           # P-8
 c10a=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/health-of-something")   # P-10
 c10b=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/contacts?page=2")       # P-10
+# P-11 (WR-2): a backslash separator, percent-encoded (%5C, %5c) or raw. nginx decodes %5C to
+# `\` in $uri and does not treat it as a separator, so without the backslash rule these miss the
+# ingress locations and reach `location /api/`, whose error log (level `error`) records the
+# request line on an upstream failure. Sent to the dead upstream so that failure is exercised.
+c11a=$(code "$DEAD/api/v1/webhooks%5Cproviders%5C$K11A")                            # P-11
+c11b=$(code "$DEAD/api/v1/webhooks%5cproviders/$K11B")                              # P-11
+c11c=$(code "$DEAD/api/v1%5Cwebhooks%5Cproviders%5C$K11C")                          # P-11
+c11d=$(code "$DEAD/api/v1/webhooks\\providers\\$K11D")                              # P-11 raw
 sleep 0.5
 docker exec "$NAME" nginx -s reopen >/dev/null 2>&1 || true
 sleep 0.3
@@ -146,6 +155,10 @@ check "P-9 signature header value in NO log line" 'absent "$SIG"'
 check "P-9 bearer token in NO log line" 'absent "$TOKEN"'
 check "P-9 body MSISDN and message text in NO log line" 'absent "$MSISDN" && absent "$TEXT"'
 check "P-10 other routes keep their full path" '[ "$c10a$c10b" = 200200 ] && has "GET /api/v1/health-of-something HTTP/1.1\" 200" && has "GET /api/v1/contacts?page=2 HTTP/1.1\" 200"'
+check "P-11 encoded backslash %5C: refused (404), key in NO log line" '[ "$c11a" = 404 ] && absent "$K11A"'
+check "P-11 lower-case %5c: refused (404), key in NO log line" '[ "$c11b" = 404 ] && absent "$K11B"'
+check "P-11 every separator %5C: refused (404), key in NO log line" '[ "$c11c" = 404 ] && absent "$K11C"'
+check "P-11 raw backslash: refused (404), key in NO log line" '[ "$c11d" = 404 ] && absent "$K11D"'
 echo "--- access.log (sentinel-free) ---"; cut -c1-200 "$ACCESS"
 echo "--- error.log lines: $(wc -l < "$WORK/log/error.log" 2>/dev/null || echo 0)"
 if [ "$NEG" = "1" ]; then

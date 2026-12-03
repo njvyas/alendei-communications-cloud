@@ -85,19 +85,19 @@ With exactly this one proxy, `TRUSTED_PROXY_HOPS=1`.
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto https;
   }
-  location ~* ^/api/(?:.*/)?(?:webhooks?(?:/|$)|.*%) {
+  location ~* ^/api/(?:.*/)?(?:webhooks?(?:/|$)|.*%|.*\x5c) {
     access_log /var/log/nginx/access.log acc_redacted;
     error_log  /var/log/nginx/error.log crit;
     return 404;
   }
 ```
 
-Then `nginx -t`, reload, and verify on the host through the real HTTPS endpoint with the full probe set (G-3: both forms, a query string, an upper-case, an encoded, a double-encoded and a doubled-slash variant, an over-long header and an over-long URI, each request also carrying a signature header, a bearer token and a body with an MSISDN-shaped value and message text). Record the output as evidence:
+Then `nginx -t`, reload, and verify on the host through the real HTTPS endpoint with the full probe set (G-3: both forms, a query string, an upper-case, an encoded, a double-encoded, a doubled-slash and an encoded-backslash variant, an over-long header and an over-long URI, each request also carrying a signature header, a bearer token and a body with an MSISDN-shaped value and message text). Record the output as evidence:
 
 ```bash
 Q="https://<QA address>"; r() { openssl rand -hex 8; }
 K1="od19k1-$(r)"; K2="od19k2-$(r)"; HK="od19h-$(r)"; K5="od19k5-$(r)"; K6="od19k6-$(r)"
-K7="od19k7-$(r)"; K8="od19k8-$(r)"; K9="od19k9-$(r)"; KA="od19ka-$(r)"
+K7="od19k7-$(r)"; K8="od19k8-$(r)"; K9="od19k9-$(r)"; KA="od19ka-$(r)"; KB="od19kb-$(r)"
 SIG="od19sig-$(r)"; TOK="od19tok-$(r)"; MSISDN="+919900$(shuf -i 100000-999999 -n 1)"; TEXT="od19-text-$(r)"
 PAD="$(head -c 9000 /dev/zero | tr '\0' 'a')"
 p() { curl -sk --path-as-is -o /dev/null -w '%{http_code} ' -X POST -H 'content-type: application/json' \
@@ -110,9 +110,10 @@ p "$Q/API/V1/WEBHOOKS/PROVIDERS/$K5"                                            
 p "$Q/api/v1/webhooks/provider%73/$K6"                                          # encoded
 p "$Q/api/v1/w%2565bhooks/providers/$K9"                                        # double-encoded
 p "$Q/api/v1/webhooks//providers/$KA"                                           # doubled slash
+p "$Q/api/v1/webhooks%5Cproviders%5C$KB"                                       # encoded backslash (WR-2)
 p -H "X-Pad: $PAD" "$Q/api/v1/webhooks/providers/$K7"                           # header too large (400)
 p "$Q/api/v1/webhooks/providers/$K8?pad=$PAD"; echo                             # URI too long (414)
-for v in "$K1" "$K2" "$HK" "$K5" "$K6" "$K7" "$K8" "$K9" "$KA" "$SIG" "$TOK" "$MSISDN" "$TEXT"; do
+for v in "$K1" "$K2" "$HK" "$K5" "$K6" "$K7" "$K8" "$K9" "$KA" "$KB" "$SIG" "$TOK" "$MSISDN" "$TEXT"; do
   printf '%s proxy:%s api:%s\n' "${v:0:8}" "$(sudo cat /var/log/nginx/*.log | grep -cF -- "$v")" \
     "$($C logs api 2>&1 | grep -cF -- "$v")"
 done                                           # every count must be 0
