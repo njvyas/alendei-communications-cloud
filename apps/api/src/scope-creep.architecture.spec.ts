@@ -2235,7 +2235,13 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
     const subdirs = readdirSync(dir)
       .filter((n) => statSync(join(dir, n)).isDirectory())
       .sort();
-    expect(subdirs).toEqual(['http-receipt', 'smpp']);
+    expect(subdirs).toEqual(['conformance', 'http-receipt', 'smpp']);
+    // SMPP-INT-01: conformance kit is test code only (`*.spec.ts` exclusively, no socket/app code).
+    const conformanceEntries = readdirSync(join(dir, 'conformance')).filter((n) =>
+      n.endsWith('.ts'),
+    );
+    expect(conformanceEntries.length).toBeGreaterThan(0);
+    expect(conformanceEntries.every((n) => n.endsWith('.spec.ts'))).toBe(true);
 
     const everything = (d: string): string[] =>
       readdirSync(d).flatMap((name) => {

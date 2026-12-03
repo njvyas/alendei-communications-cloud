@@ -22,6 +22,7 @@ import { Logger } from '@nestjs/common';
 import {
   CHANNEL_CODES,
   NORMALIZED_DELIVERY_EVENT_KINDS,
+  PROVIDER_ADAPTER_KEYS,
   PROVIDER_FAILURE_CATEGORIES,
   PROVIDER_FAILURE_ORIGINS,
   PROVIDER_SUBMISSION_DEFAULTS,
@@ -29,8 +30,10 @@ import {
   WEBHOOK_REPLAY_WINDOW_SECONDS,
   type ChannelCode,
   type NormalizedDeliveryEventKind,
+  type ProviderAdapterCapabilities,
   type ProviderAdapterContext,
   type ProviderFailureCategory,
+  type ProviderHealthProbe,
   type ProviderSubmission,
   type ProviderSubmissionResult,
   type RawWebhookRequest,
@@ -191,6 +194,35 @@ let seq = 0;
 const attemptId = () =>
   `01900000-0000-7000-8000-${(0xc0000000000 + ++seq).toString(16).padStart(12, '0')}`;
 
+/** Companion stub satisfying `PROVIDER_ADAPTER_KEYS` when a single adapter runs conformance. */
+class ConformanceCompanionAdapter extends GuardedProviderAdapter {
+  constructor(readonly adapterKey: string) {
+    super();
+    Object.freeze(this);
+  }
+  capabilities(): ProviderAdapterCapabilities {
+    return { channels: ['sms'] };
+  }
+  healthCheck(): Promise<ProviderHealthProbe> {
+    return Promise.resolve({ healthy: false, latencyMs: 0 });
+  }
+  protected submit(): Promise<ProviderSubmissionResult> {
+    return Promise.reject(new Error('companion stub not under test'));
+  }
+  estimateCost(): Promise<never> {
+    return Promise.reject(new Error('n/a'));
+  }
+  checkStatus(): Promise<never> {
+    return Promise.reject(new Error('n/a'));
+  }
+  verifyWebhook(): Promise<never> {
+    return Promise.reject(new Error('n/a'));
+  }
+  parseWebhook(): never {
+    throw new Error('n/a');
+  }
+}
+
 /** The production path for one adapter instance: ledger → issuer → executor (sole redeemer). */
 function rig(
   timer: ConformanceVirtualTimer,
@@ -199,7 +231,16 @@ function rig(
 ) {
   const ledger = new CircuitAdmissions(timer, { submissionTimeoutMs: TIMEOUT_MS });
   const issuer = ledger.claimIssuer();
-  const executor = new ProviderSubmissionExecutor(timer, ledger, [adapter]);
+  const companions = PROVIDER_ADAPTER_KEYS.filter((k) => k !== adapter.adapterKey).map(
+    (k) => new ConformanceCompanionAdapter(k),
+  );
+  const executor = new ProviderSubmissionExecutor(
+    timer,
+    ledger,
+    [adapter, ...companions],
+    undefined,
+    { permittedRealRecipients: [RECIPIENT] },
+  );
   const admit = () =>
     issuer.issue({
       providerId: PROVIDER_ID,
