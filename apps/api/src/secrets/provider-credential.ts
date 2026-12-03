@@ -9,22 +9,19 @@
  *
  *   M2-AR-5 — a `ResolvedCredential` can be created only by `resolveProviderCredential` (the
  *     constructor is guarded by a module-private token), and a reference whose backend differs
- *     from the configured `SecretsPort` backend fails closed before anything is resolved.
+ *     from its configured `SecretsPort` backend fails closed before anything is resolved.
  *   M2-AR-4 — `ProviderCredentialCache` serves a value for at most 60 s (injected clock), and
- *     `invalidate` drops it at once (rotation, revocation, bind refused).
+ *     `invalidate` drops it at once (both cache entry and underlying `SecretsPort` cache).
  *   M2-AR-2 — every error is a `ProviderCredentialError` with a fixed code and message: no
  *     reference, locator or value. The credential renders as `[REDACTED]` in JSON, string and
  *     `util.inspect` form.
  *
- * For SMPP the reference is resolved at each bind or rebind, not per submission: a narrow
- * ADR-017 deviation approved 27-Nov-2026 (recorded in `provider-adapters/smpp/smpp.adapter.ts`).
- *
- * R-1 (03-Dec-2026): every provider credential is stored SEALED (`provider-credential-seal.ts`,
- * `docs/PROVIDER_CREDENTIAL_SEALING.md`). The reference resolves, through `SecretsPort` and
- * its unchanged policy, to an envelope; the key-encryption key resolves the same way from its
- * own reference (`PROVIDER_CREDENTIAL_KEK_REF`); the value is opened only here, in memory. A
- * value that is not an envelope is refused (`not_sealed`): no plaintext provider credential is
- * accepted from any backend.
+ * R-1 Security Remediation (03-Dec-2026):
+ *   - Sealed envelopes use versioned `accpc2.<kid>.<iv>.<ciphertext>.<tag>` framing with fixed
+ *     length padding (`provider-credential-seal.ts`, `docs/PROVIDER_CREDENTIAL_SEALING.md`).
+ *   - KEKs may live on a distinct trust plane (`kekSecrets`) separate from the envelope backend,
+ *     and zero-downtime KEK rotation is supported via optional `previousKekReference`.
+ *   - Decoded KEK buffers and decrypted frame buffers are zeroised in `finally`.
  *
  * Not covered here, and recorded as open: M2-AR-1 (the claim-bound database read of the
  * reference) and M2-AR-3 (the two-person lifecycle) need the `provider_credentials` migration,
@@ -34,17 +31,17 @@
 import { inspect } from 'node:util';
 
 import {
-  decodeProviderCredentialKek,
+  PROVIDER_CREDENTIAL_REFERENCE,
   ProviderCredentialSealError,
   unsealProviderCredential,
+  withDecodedKeks,
 } from './provider-credential-seal';
 import { parseSecretReference, type SecretsPort } from './secrets.port';
 
+export { PROVIDER_CREDENTIAL_REFERENCE };
+
 /** The longest a resolved provider credential may be served from cache (M2-AR-4). */
 export const PROVIDER_CREDENTIAL_CACHE_MAX_MS = 60_000;
-
-/** `<backend>:<locator>`: a lower-case backend name and a plain locator, nothing else. */
-export const PROVIDER_CREDENTIAL_REFERENCE = /^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9_./-]{1,200}$/;
 
 export const PROVIDER_CREDENTIAL_ERROR_CODES = [
   'invalid_reference',
@@ -65,7 +62,7 @@ const MESSAGES: Readonly<Record<ProviderCredentialErrorCode, string>> = {
   empty_value: 'The provider credential resolved to an empty value',
   kek_unavailable: 'The provider credential key-encryption key could not be resolved',
   kek_invalid: 'The provider credential key-encryption key is not valid',
-  not_sealed: 'The provider credential is not sealed; plaintext credentials are refused',
+  not_sealed: 'The provider credential is not sealed; plaintext or accpc1 credentials are refused',
   unseal_failed: 'The provider credential could not be opened',
 };
 
@@ -111,6 +108,18 @@ export class ResolvedCredential {
 }
 Object.freeze(ResolvedCredential.prototype);
 
+export interface ProviderCredentialKekConfig {
+  /** Active KEK reference. */
+  readonly currentRef: string;
+  /** Optional previous KEK reference accepted during zero-downtime KEK rotation. */
+  readonly previousRef?: string;
+  /**
+   * Optional dedicated SecretsPort for KEK resolution on a separate trust plane (e.g. KMS,
+   * Vault, or root-owned mount). Falls back to the credential port only in single-plane mode.
+   */
+  readonly kekSecrets?: SecretsPort;
+}
+
 /** A reference in the `<backend>:<locator>` form whose backend is the port's; else fail closed. */
 function checkReference(secrets: SecretsPort, reference: string): void {
   if (typeof reference !== 'string' || !PROVIDER_CREDENTIAL_REFERENCE.test(reference)) {
@@ -127,20 +136,52 @@ function checkReference(secrets: SecretsPort, reference: string): void {
   }
 }
 
+function normalizeKekConfig(
+  kek: string | ProviderCredentialKekConfig,
+): ProviderCredentialKekConfig {
+  return typeof kek === 'string' ? { currentRef: kek } : kek;
+}
+
+function mapSealError(error: unknown): ProviderCredentialError {
+  if (error instanceof ProviderCredentialSealError) {
+    switch (error.code) {
+      case 'kek_invalid':
+        return new ProviderCredentialError('kek_invalid');
+      case 'not_sealed':
+        return new ProviderCredentialError('not_sealed');
+      case 'reference_invalid':
+        return new ProviderCredentialError('invalid_reference');
+      default:
+        return new ProviderCredentialError('unseal_failed');
+    }
+  }
+  return new ProviderCredentialError('unseal_failed');
+}
+
 /**
- * Resolves a provider credential reference through `SecretsPort` and opens its sealed envelope
- * with the key-encryption key named by `kekReference` (R-1). Both references must name the
- * port's backend; otherwise it fails closed without calling the port (M2-AR-5).
+ * Resolves a provider credential reference through `secrets` and opens its `accpc2` sealed
+ * envelope using current (or previous, during rotation) KEK resolved through `kekSecrets ?? secrets`.
  */
 export async function resolveProviderCredential(
   secrets: SecretsPort,
   reference: string,
-  kekReference: string,
+  kekConfig: string | ProviderCredentialKekConfig,
 ): Promise<ResolvedCredential> {
+  const cfg = normalizeKekConfig(kekConfig);
+  const kekPort = cfg.kekSecrets ?? secrets;
+
   checkReference(secrets, reference);
-  checkReference(secrets, kekReference);
+  checkReference(kekPort, cfg.currentRef);
   // The KEK is never a provider credential's own reference (R1-F2).
-  if (reference === kekReference) throw new ProviderCredentialError('invalid_reference');
+  if (reference === cfg.currentRef || reference === cfg.previousRef) {
+    throw new ProviderCredentialError('invalid_reference');
+  }
+  if (cfg.previousRef !== undefined) {
+    if (cfg.previousRef === cfg.currentRef) {
+      throw new ProviderCredentialError('invalid_reference');
+    }
+    checkReference(kekPort, cfg.previousRef);
+  }
   let envelope: string;
   try {
     envelope = await secrets.resolve(reference);
@@ -151,21 +192,41 @@ export async function resolveProviderCredential(
   if (typeof envelope !== 'string' || envelope.length === 0) {
     throw new ProviderCredentialError('empty_value');
   }
-  let kekText: string;
-  try {
-    kekText = await secrets.resolve(kekReference);
-  } catch {
-    throw new ProviderCredentialError('kek_unavailable');
+
+  const kekTexts: { readonly text: string }[] = [];
+  for (const kekRef of [
+    cfg.currentRef,
+    ...(cfg.previousRef !== undefined ? [cfg.previousRef] : []),
+  ]) {
+    try {
+      const text = await kekPort.resolve(kekRef);
+      kekTexts.push({ text });
+    } catch {
+      throw new ProviderCredentialError('kek_unavailable');
+    }
   }
+
   let value: string;
   try {
-    value = unsealProviderCredential(decodeProviderCredentialKek(kekText), reference, envelope);
+    value = withDecodedKeks(kekTexts, (keks) =>
+      unsealProviderCredential(keks, reference, envelope),
+    );
   } catch (e) {
-    const code = e instanceof ProviderCredentialSealError ? e.code : 'unseal_failed';
-    throw new ProviderCredentialError(code === 'value_invalid' ? 'unseal_failed' : code);
+    throw mapSealError(e);
   }
   if (value.length === 0) throw new ProviderCredentialError('empty_value');
   return new ResolvedCredential(CONSTRUCTION, value);
+}
+
+export interface ProviderCredentialCacheOptions {
+  readonly now: () => number;
+  /** The active KEK reference (`PROVIDER_CREDENTIAL_KEK_REF`, R-1). */
+  readonly kekReference: string;
+  /** Optional previous KEK reference accepted during rotation (`PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF`). */
+  readonly previousKekReference?: string;
+  /** Optional separate SecretsPort for KEK trust-plane isolation. */
+  readonly kekSecrets?: SecretsPort;
+  readonly ttlMs?: number;
 }
 
 /**
@@ -174,7 +235,7 @@ export async function resolveProviderCredential(
  */
 export class ProviderCredentialCache {
   readonly #secrets: SecretsPort;
-  readonly #kekReference: string;
+  readonly #kekConfig: ProviderCredentialKekConfig;
   readonly #now: () => number;
   readonly #ttlMs: number;
   readonly #entries = new Map<
@@ -182,15 +243,7 @@ export class ProviderCredentialCache {
     { readonly at: number; readonly value: Promise<ResolvedCredential> }
   >();
 
-  constructor(
-    secrets: SecretsPort,
-    options: {
-      readonly now: () => number;
-      /** The key-encryption key's secrets reference (`PROVIDER_CREDENTIAL_KEK_REF`, R-1). */
-      readonly kekReference: string;
-      readonly ttlMs?: number;
-    },
-  ) {
+  constructor(secrets: SecretsPort, options: ProviderCredentialCacheOptions) {
     const ttl = options.ttlMs ?? PROVIDER_CREDENTIAL_CACHE_MAX_MS;
     if (!Number.isFinite(ttl) || ttl < 0 || ttl > PROVIDER_CREDENTIAL_CACHE_MAX_MS) {
       throw new RangeError(
@@ -206,8 +259,25 @@ export class ProviderCredentialCache {
         'The key-encryption key reference must be a <backend>:<locator> reference',
       );
     }
+    if (options.previousKekReference !== undefined) {
+      if (
+        typeof options.previousKekReference !== 'string' ||
+        !PROVIDER_CREDENTIAL_REFERENCE.test(options.previousKekReference) ||
+        options.previousKekReference === options.kekReference
+      ) {
+        throw new TypeError(
+          'The previous key-encryption key reference must be a distinct <backend>:<locator> reference',
+        );
+      }
+    }
     this.#secrets = secrets;
-    this.#kekReference = options.kekReference;
+    this.#kekConfig = {
+      currentRef: options.kekReference,
+      ...(options.previousKekReference !== undefined
+        ? { previousRef: options.previousKekReference }
+        : {}),
+      ...(options.kekSecrets !== undefined ? { kekSecrets: options.kekSecrets } : {}),
+    };
     this.#now = options.now;
     this.#ttlMs = ttl;
   }
@@ -218,7 +288,7 @@ export class ProviderCredentialCache {
     const hit = this.#entries.get(reference);
     if (hit && now - hit.at < this.#ttlMs) return hit.value;
     this.#entries.delete(reference);
-    const value = resolveProviderCredential(this.#secrets, reference, this.#kekReference);
+    const value = resolveProviderCredential(this.#secrets, reference, this.#kekConfig);
     if (this.#ttlMs > 0) {
       this.#entries.set(reference, { at: now, value });
       value.catch(() => {
@@ -228,8 +298,28 @@ export class ProviderCredentialCache {
     return value;
   }
 
-  /** Drops a cached credential at once: after a refused bind, a rotation or a revocation. */
+  /**
+   * Drops a cached credential at once: after a refused bind, a rotation or a revocation.
+   * Also evicts the reference from the underlying `SecretsPort` if supported (`CR-6`).
+   */
   invalidate(reference: string): void {
     this.#entries.delete(reference);
+    this.#secrets.invalidate?.(reference);
+  }
+
+  /** Drops all cached credentials and underlying KEK/credential backend cache entries during KEK rotation. */
+  invalidateAll(): void {
+    const refs = [...this.#entries.keys()];
+    this.#entries.clear();
+    for (const ref of refs) {
+      this.#secrets.invalidate?.(ref);
+    }
+    this.#secrets.invalidateAll?.();
+    const kekPort = this.#kekConfig.kekSecrets ?? this.#secrets;
+    kekPort.invalidate?.(this.#kekConfig.currentRef);
+    if (this.#kekConfig.previousRef !== undefined) {
+      kekPort.invalidate?.(this.#kekConfig.previousRef);
+    }
+    this.#kekConfig.kekSecrets?.invalidateAll?.();
   }
 }

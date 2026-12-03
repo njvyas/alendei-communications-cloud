@@ -324,6 +324,20 @@ export const envSchema = z.object({
    */
   PROVIDER_CREDENTIAL_KEK_REF: secretRef.optional(),
   /**
+   * R-1 rotation: optional previous KEK reference accepted alongside `PROVIDER_CREDENTIAL_KEK_REF`
+   * during zero-downtime key rotation (`accpc2.<kid>.*`).
+   */
+  PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF: secretRef.optional(),
+  /**
+   * R-1 trust-plane separation (QA pilot): optional absolute path to a dedicated root/mode-600
+   * key file holding KEK values outside `release.env` and `process.env`.
+   */
+  PROVIDER_CREDENTIAL_KEK_FILE: z
+    .string()
+    .trim()
+    .refine((v) => v.startsWith('/'), 'must be an absolute path')
+    .optional(),
+  /**
    * R-9: the only recipients a real (non-simulator) provider may be asked to send to, as
    * E.164 numbers, comma-separated, at most 10. Enforced by the submission executor for every
    * non-simulator adapter: empty means no real send is permitted. Refused in production.
@@ -562,7 +576,26 @@ export function smppAdapterProblems(env: Env): string[] {
         'REAL_PROVIDER_PERMITTED_RECIPIENTS is a QA-only control and is refused when APP_ENV=production',
       );
     }
+    if (env.PROVIDER_CREDENTIAL_KEK_FILE) {
+      problems.push(
+        'PROVIDER_CREDENTIAL_KEK_FILE is a QA-only env-file control and is refused when APP_ENV=production',
+      );
+    }
     return problems;
+  }
+  if (env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF && !env.PROVIDER_CREDENTIAL_KEK_REF) {
+    problems.push(
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF requires PROVIDER_CREDENTIAL_KEK_REF to be set',
+    );
+  }
+  if (
+    env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF &&
+    env.PROVIDER_CREDENTIAL_KEK_REF &&
+    env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF === env.PROVIDER_CREDENTIAL_KEK_REF
+  ) {
+    problems.push(
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must differ from PROVIDER_CREDENTIAL_KEK_REF',
+    );
   }
   if (!env.SMPP_ADAPTER_ENABLED) return problems;
   if (!env.SMPP_PROFILE_FILE) {

@@ -26,6 +26,7 @@ import {
 
 import { encodeGsm7Unpacked, encodeUcs2, gsm7Septets } from './gsm7';
 import { SMPP_TON, type SmppProfile, type SmppTlvStringFormat } from './profile';
+import { canonicalizeE164Recipient } from './recipient-allowlist';
 
 /** Standard SMPP v3.4 TLV tags the planner uses (§5.3.2). */
 export const SMPP_TLV = {
@@ -100,9 +101,6 @@ export interface SmppSubmitPlanInput {
   readonly referenceNumber: number;
 }
 
-/** E.164 digits with an optional leading `+`: 6 to 15 digits, no leading zero. */
-const RECIPIENT = /^\+?[1-9][0-9]{5,14}$/;
-
 const ASCII = new TextEncoder();
 
 export function planSmppSubmission(
@@ -130,7 +128,8 @@ export function planSmppSubmission(
   if (sms.dlt.headerId === undefined) {
     return refuse('INVALID_REQUEST', 'The DLT header (sender) is required for SMPP submission');
   }
-  if (!RECIPIENT.test(submission.recipient)) {
+  const canonicalRecipient = canonicalizeE164Recipient(submission.recipient);
+  if (!canonicalRecipient) {
     return refuse('INVALID_RECIPIENT', 'The recipient is not an E.164 number');
   }
 
@@ -170,7 +169,7 @@ export function planSmppSubmission(
     destAddrNpi: profile.destinationAddress.npi,
     destinationAddr:
       profile.destinationAddress.ton === SMPP_TON.INTERNATIONAL
-        ? submission.recipient.replace(/^\+/, '')
+        ? canonicalRecipient.slice(1)
         : submission.recipient,
     protocolId: 0,
     priorityFlag: 0,

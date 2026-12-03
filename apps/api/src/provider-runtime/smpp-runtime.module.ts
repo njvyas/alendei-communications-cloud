@@ -1,7 +1,7 @@
 /**
  * R-2 (CTO authorisation 03-Dec-2026) — the deployment plane of the generic SMPP adapter: the
- * one place that reads the SMPP runtime configuration document and holds the secrets port for
- * provider credentials. Provider code receives only the `SMPP_RUNTIME` token
+ * one place that reads the SMPP runtime configuration document and holds the secrets port(s) for
+ * provider credentials and KEKs. Provider code receives only the `SMPP_RUNTIME` token
  * (`provider-adapters/smpp/smpp-runtime.ts`), as the simulator receives its key source
  * (`webhooks/webhook-key-material.module.ts`, D-2).
  *
@@ -9,8 +9,10 @@
  *  - Enabled: `SMPP_PROFILE_FILE` is read once at start-up and parsed strictly
  *    (`parseSmppRuntimeConfig`); every `credentialRef` must name the configured secrets backend.
  *    Any problem refuses the start (fail closed), with errors that never quote a value.
- *  - Credentials resolve through `ProviderCredentialCache` (60 s, sealed envelopes only, R-1)
- *    with the key-encryption key named by `PROVIDER_CREDENTIAL_KEK_REF`.
+ *  - Credentials resolve through `ProviderCredentialCache` (60 s, `accpc2` sealed envelopes only, R-1)
+ *    with current KEK `PROVIDER_CREDENTIAL_KEK_REF` and optional `PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF`.
+ *  - When `PROVIDER_CREDENTIAL_KEK_FILE` is set, KEKs resolve from an isolated `EnvFileSecretsAdapter`
+ *    trust plane (`kekSecrets`) separate from `SECRETS_PORT`.
  *  - Sessions start only on an instance that runs the dispatch worker (R-8, `SmppLifecycle`).
  */
 import { readFileSync, statSync } from 'node:fs';
@@ -18,9 +20,6 @@ import { readFileSync, statSync } from 'node:fs';
 import { Global, Module } from '@nestjs/common';
 
 import { AppConfigService } from '../config/app-config.service';
-import { parseSecretReference } from '../secrets/secrets.port';
-import { ProviderCredentialCache } from '../secrets/provider-credential';
-import { SECRETS_PORT, type SecretsPort } from '../secrets/secrets.port';
 import {
   parseSmppRuntimeConfig,
   SMPP_RUNTIME_CONFIG_MAX_BYTES,
@@ -30,6 +29,9 @@ import {
   SMPP_RUNTIME,
   type SmppRuntime,
 } from '../provider-adapters/smpp/smpp-runtime';
+import { EnvFileSecretsAdapter } from '../secrets/env-secrets.adapter';
+import { ProviderCredentialCache } from '../secrets/provider-credential';
+import { parseSecretReference, SECRETS_PORT, type SecretsPort } from '../secrets/secrets.port';
 
 export class SmppRuntimeConfigurationError extends Error {
   constructor(readonly problems: readonly string[]) {
@@ -60,19 +62,39 @@ export function readSmppRuntimeDocument(path: string): string {
   }
 }
 
-/** Builds the runtime from configuration; pure apart from the injected file reader. */
+function backendOfRef(ref: string): string | null {
+  try {
+    return parseSecretReference(ref).backend;
+  } catch {
+    return null;
+  }
+}
+
+/** Builds the runtime from configuration; pure apart from injected readers / KEK secret source. */
 export function buildSmppRuntime(
   config: AppConfigService,
   secrets: SecretsPort,
   readDocument: (path: string) => string = readSmppRuntimeDocument,
   now: () => number = () => performance.now(),
+  kekSecrets?: SecretsPort,
 ): SmppRuntime {
-  const { adapterEnabled, profileFile, credentialKekRef } = config.smpp;
+  const {
+    adapterEnabled,
+    profileFile,
+    credentialKekRef,
+    previousCredentialKekRef,
+    credentialKekFile,
+  } = config.smpp;
   if (!adapterEnabled) return DISABLED_SMPP_RUNTIME;
   // validateEnv already requires both when enabled; checked again so this cannot be bypassed.
   if (!profileFile || !credentialKekRef) {
     throw new SmppRuntimeConfigurationError([
       'SMPP_PROFILE_FILE and PROVIDER_CREDENTIAL_KEK_REF are required when SMPP is enabled',
+    ]);
+  }
+  if (previousCredentialKekRef !== undefined && previousCredentialKekRef === credentialKekRef) {
+    throw new SmppRuntimeConfigurationError([
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must differ from PROVIDER_CREDENTIAL_KEK_REF',
     ]);
   }
   const parsed = parseSmppRuntimeConfig(readDocument(profileFile));
@@ -86,23 +108,60 @@ export function buildSmppRuntime(
       `${mismatched} credentialRef(s) name another secrets backend than SECRETS_BACKEND`,
     ]);
   }
-  // Review R2-F1: the key-encryption key is checked at start-up too, not at the first bind.
-  let kekBackend: string | null;
-  try {
-    kekBackend = parseSecretReference(credentialKekRef).backend;
-  } catch {
-    kekBackend = null;
+
+  let effectiveKekSecrets = kekSecrets;
+  if (!effectiveKekSecrets && credentialKekFile) {
+    try {
+      const filePort = new EnvFileSecretsAdapter(credentialKekFile);
+      filePort.verifyReadable();
+      effectiveKekSecrets = filePort;
+    } catch (error) {
+      throw new SmppRuntimeConfigurationError([
+        error instanceof Error
+          ? error.message
+          : 'PROVIDER_CREDENTIAL_KEK_FILE cannot be initialized',
+      ]);
+    }
   }
-  if (kekBackend !== backend) {
+
+  const kekBackendExpected = (effectiveKekSecrets ?? secrets).backend.toLowerCase();
+  // Review R2-F1: the key-encryption keys are checked at start-up too, not at the first bind.
+  if (backendOfRef(credentialKekRef) !== kekBackendExpected) {
     throw new SmppRuntimeConfigurationError([
-      'PROVIDER_CREDENTIAL_KEK_REF must be a reference on the SECRETS_BACKEND backend',
+      'PROVIDER_CREDENTIAL_KEK_REF must be a reference on the configured KEK secrets backend',
     ]);
   }
+  if (
+    previousCredentialKekRef !== undefined &&
+    backendOfRef(previousCredentialKekRef) !== kekBackendExpected
+  ) {
+    throw new SmppRuntimeConfigurationError([
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must be a reference on the configured KEK secrets backend',
+    ]);
+  }
+  const selfReferential = [...parsed.providers.values()].some(
+    ({ smpp }) =>
+      smpp.credentialRef === credentialKekRef ||
+      (previousCredentialKekRef !== undefined && smpp.credentialRef === previousCredentialKekRef),
+  );
+  if (selfReferential) {
+    throw new SmppRuntimeConfigurationError([
+      'provider credentialRef must not equal a key-encryption key reference',
+    ]);
+  }
+
   return Object.freeze({
     enabled: true,
     warmOnStart: config.dispatch.workerEnabled,
     providers: parsed.providers,
-    bindSecrets: new ProviderCredentialCache(secrets, { now, kekReference: credentialKekRef }),
+    bindSecrets: new ProviderCredentialCache(secrets, {
+      now,
+      kekReference: credentialKekRef,
+      ...(previousCredentialKekRef !== undefined
+        ? { previousKekReference: previousCredentialKekRef }
+        : {}),
+      ...(effectiveKekSecrets !== undefined ? { kekSecrets: effectiveKekSecrets } : {}),
+    }),
   });
 }
 

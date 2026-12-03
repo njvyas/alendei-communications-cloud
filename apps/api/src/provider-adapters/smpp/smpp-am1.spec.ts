@@ -11,8 +11,10 @@ import {
 } from '@acc/contracts';
 
 import { FakeSmsc } from './test/fake-smsc';
+import { EnvSecretsAdapter } from '../../secrets/env-secrets.adapter';
 import { ProviderCredentialCache } from '../../secrets/provider-credential';
 import { sealProviderCredential } from '../../secrets/provider-credential-seal';
+import { SmppReceiptDiagnosticStore } from './receipt-diagnostics';
 import type { SecretsPort } from '../../secrets/secrets.port';
 import { CircuitAdmissions, CircuitAdmissionRequired } from '../circuit-admission';
 import { signHttpReceipt } from '../http-receipt/http-receipt';
@@ -181,10 +183,13 @@ async function harness(): Promise<Harness> {
     ],
     [PROVIDER_NO_RECEIPTS, { smpp: smppProfile(fake.port) }],
   ]);
+  const diagnostics = new SmppReceiptDiagnosticStore();
   const adapter = new SmppAdapter({
     providers,
     bindSecrets: credentialCache(secrets),
     receiptKeys: async () => [receiptKey],
+    recipientPolicy: { mode: 'allowlist', recipients: [RECIPIENT] },
+    receiptDiagnostics: diagnostics,
     random: () => 0.5,
     log: (e) => {
       logs.push(e);
@@ -273,6 +278,7 @@ function assertRedacted(h: Harness, texts: readonly string[]): void {
   });
   expect(observable).not.toContain(h.bindSecret);
   expect(observable).not.toContain(KEK.toString('base64'));
+  expect(observable).not.toContain('accpc2.');
   expect(observable).not.toContain('accpc1.');
   expect(observable).not.toContain(h.receiptKey.toString('hex'));
   expect(observable).not.toContain('919000000001');
@@ -775,6 +781,7 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
       ]),
       bindSecrets: credentialCache(secrets),
       receiptKeys: async () => [],
+      recipientPolicy: { mode: 'allowlist', recipients: [RECIPIENT] },
     });
     const ledger = new CircuitAdmissions(new RealSubmissionTimer(), ledgerOptions);
     const issuer = ledger.claimIssuer();
@@ -988,5 +995,255 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
       assertSmppTimeoutRelationship(SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS),
     ).toThrow(RangeError);
     expect(() => assertSmppTimeoutRelationship(Number.NaN)).toThrow(RangeError);
+  });
+});
+
+describe('AM-1: independent security remediation (R-1 rotation, R-9 allowlist, D-6 diagnostics, no resend)', () => {
+  const context = {
+    providerId: PROVIDER,
+    adapterKey: 'smpp',
+    channel: 'sms' as const,
+    capabilities: {},
+  };
+
+  function submitFixture(
+    recipient = RECIPIENT,
+    submissionId = '01900000-0000-7000-8000-0000000000d1',
+  ): ProviderSubmission {
+    return {
+      submissionId,
+      correlationId: 'sec-rem-1',
+      channel: 'sms',
+      recipient,
+      content: { text: 'Allowed text' },
+      sms: { dlt: DLT, encoding: 'GSM-7', segments: 1 },
+    };
+  }
+
+  function permitFor(
+    adapter: SmppAdapter,
+    submission: ProviderSubmission,
+    submissionTimeoutMs?: number,
+  ) {
+    const ledger = new CircuitAdmissions(
+      new RealSubmissionTimer(),
+      submissionTimeoutMs !== undefined ? { submissionTimeoutMs } : undefined,
+    );
+    const issuer = ledger.claimIssuer();
+    const redeemer = ledger.claimRedeemer();
+    const admission = issuer.issue({
+      providerId: PROVIDER,
+      adapterKey: 'smpp',
+      channel: 'sms',
+      capabilities: {},
+      ticket: { generation: 1, probeId: null },
+      circuitPolicyVersion: 1,
+    });
+    return redeemer.authorize(redeemer.redeem(admission, submission), adapter);
+  }
+
+  it('R-9 fail-closed allowlist refuses unconfigured policy and unapproved numbers with 0 PDUs and no leakage', async () => {
+    const bindSecret = randomBytes(4).toString('hex');
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
+    const logs: SmppSessionEvent[] = [];
+    const secrets: SecretsPort = { backend: 'env', resolve: sealedResolve(BIND_REF, bindSecret) };
+    const forbiddenRecipient = '+919999998888';
+
+    // 1. Omitted recipientPolicy -> fails closed even for valid E.164
+    const unconfiguredAdapter = new SmppAdapter({
+      providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
+      bindSecrets: credentialCache(secrets),
+      receiptKeys: async () => [],
+      log: (e) => logs.push(e),
+    });
+    unconfiguredAdapter.warmAll();
+    // 2. Allowlist policy configured for RECIPIENT only
+    const allowlistAdapter = new SmppAdapter({
+      providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
+      bindSecrets: credentialCache(secrets),
+      receiptKeys: async () => [],
+      recipientPolicy: { mode: 'allowlist', recipients: [RECIPIENT] },
+      log: (e) => logs.push(e),
+    });
+    allowlistAdapter.warmAll();
+
+    try {
+      await until(
+        () =>
+          unconfiguredAdapter.sessionState(PROVIDER) === 'bound' &&
+          allowlistAdapter.sessionState(PROVIDER) === 'bound',
+        5_000,
+        'both bound',
+      );
+      const s1 = submitFixture(RECIPIENT, '01900000-0000-7000-8000-0000000000e1');
+      const r1 = rejected(
+        await unconfiguredAdapter.send(context, s1, {
+          timeoutMs: 2_000,
+          permit: permitFor(unconfiguredAdapter, s1),
+        }),
+      );
+      expect(r1.failure).toMatchObject({
+        category: 'INVALID_RECIPIENT',
+        origin: 'local',
+        retryable: false,
+      });
+
+      const s2 = submitFixture(forbiddenRecipient, '01900000-0000-7000-8000-0000000000e2');
+      const r2 = rejected(
+        await allowlistAdapter.send(context, s2, {
+          timeoutMs: 2_000,
+          permit: permitFor(allowlistAdapter, s2),
+        }),
+      );
+      expect(r2.failure).toMatchObject({
+        category: 'INVALID_RECIPIENT',
+        origin: 'local',
+        retryable: false,
+      });
+      expect(JSON.stringify({ r2, logs })).not.toContain('9999998888');
+      expect(fake.submits).toHaveLength(0);
+
+      // Runtime safety: admission timeout <= 750ms also refuses locally with 0 PDUs.
+      const s3 = submitFixture(RECIPIENT, '01900000-0000-7000-8000-0000000000e3');
+      const shortTimeout = SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS;
+      const r3 = rejected(
+        await allowlistAdapter.send(context, s3, {
+          timeoutMs: shortTimeout,
+          permit: permitFor(allowlistAdapter, s3, shortTimeout),
+        }),
+      );
+      expect(r3.failure).toMatchObject({ category: 'CONFIGURATION_ERROR', origin: 'local' });
+      expect(fake.submits).toHaveLength(0);
+    } finally {
+      await unconfiguredAdapter.closeAll();
+      await allowlistAdapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('supports KEK rotation (previousKekReference) and live EnvSecretsAdapter invalidation on bind secret rotation', async () => {
+    const V1_SECRET = randomBytes(4).toString('hex');
+    const V2_SECRET = randomBytes(4).toString('hex');
+    const PREV_KEK = { kid: 'k-rot-1', key: randomBytes(32) };
+    const CURR_KEK = { kid: 'k-rot-2', key: randomBytes(32) };
+    const CRED_VAR = 'SMPP_ROTATION_LIVE_CRED';
+    const CURR_KEK_VAR = 'SMPP_ROTATION_LIVE_CURR_KEK';
+    const PREV_KEK_VAR = 'SMPP_ROTATION_LIVE_PREV_KEK';
+    const credRef = `env:${CRED_VAR}`;
+    const currKekRef = `env:${CURR_KEK_VAR}`;
+    const prevKekRef = `env:${PREV_KEK_VAR}`;
+
+    process.env[PREV_KEK_VAR] = `k-rot-1:${PREV_KEK.key.toString('hex')}`;
+    process.env[CURR_KEK_VAR] = `k-rot-2:${CURR_KEK.key.toString('base64url')}`;
+    process.env[CRED_VAR] = sealProviderCredential(PREV_KEK, credRef, V1_SECRET);
+
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret: V1_SECRET });
+    const envSecrets = new EnvSecretsAdapter();
+    const cache = new ProviderCredentialCache(envSecrets, {
+      now: () => performance.now(),
+      kekReference: currKekRef,
+      previousKekReference: prevKekRef,
+    });
+    const logs: SmppSessionEvent[] = [];
+    const adapter = new SmppAdapter({
+      providers: new Map([
+        [PROVIDER, { smpp: smppProfile(fake.port, { credentialRef: credRef }) }],
+      ]),
+      bindSecrets: cache,
+      receiptKeys: async () => [],
+      recipientPolicy: { mode: 'allowlist', recipients: [RECIPIENT] },
+      log: (e) => logs.push(e),
+    });
+
+    try {
+      adapter.warmAll();
+      await until(
+        () => adapter.sessionState(PROVIDER) === 'bound',
+        5_000,
+        'initial previous-kek bind',
+      );
+
+      // Re-seal under CURR_KEK, inject 1 bind refusal & drop -> bind_refused invalidates both caches -> rebinds under CURR_KEK!
+      process.env[CRED_VAR] = sealProviderCredential(CURR_KEK, credRef, V1_SECRET);
+      fake.refuseBinds = 1;
+      fake.dropAll();
+      await until(() => logs.some((e) => e.event === 'bind_refused'), 5_000, 'bind refused');
+      await until(
+        () =>
+          adapter.sessionState(PROVIDER) === 'bound' &&
+          fake.binds.filter((b) => b.accepted).length >= 2,
+        5_000,
+        'rebound after cache invalidation under current KEK',
+      );
+      process.env[CRED_VAR] = sealProviderCredential(CURR_KEK, credRef, V2_SECRET);
+      cache.invalidate(credRef);
+      expect((await cache.resolve(credRef)).reveal()).toBe(V2_SECRET);
+
+      const serialized = JSON.stringify(logs);
+      expect(serialized).not.toContain(V1_SECRET);
+      expect(serialized).not.toContain(V2_SECRET);
+      expect(serialized).not.toContain('accpc2.');
+    } finally {
+      delete process.env[CRED_VAR];
+      delete process.env[CURR_KEK_VAR];
+      delete process.env[PREV_KEK_VAR];
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('persists redacted deliver_sm correlation diagnostics and never resends after an unknown outcome', async () => {
+    const bindSecret = randomBytes(4).toString('hex');
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
+    const secrets: SecretsPort = { backend: 'env', resolve: sealedResolve(BIND_REF, bindSecret) };
+    const diagnostics = new SmppReceiptDiagnosticStore();
+    const adapter = new SmppAdapter({
+      providers: new Map([[PROVIDER, { smpp: smppProfile(fake.port) }]]),
+      bindSecrets: credentialCache(secrets),
+      receiptKeys: async () => [],
+      recipientPolicy: { mode: 'allowlist', recipients: [RECIPIENT] },
+      receiptDiagnostics: diagnostics,
+    });
+
+    try {
+      adapter.warmAll();
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+
+      // Accepted message correlates with deliver_sm in diagnostic store (informational_only)
+      const subId1 = '01900000-0000-7000-8000-0000000000f1';
+      const s1 = submitFixture(RECIPIENT, subId1);
+      const acc = accepted(
+        await adapter.send(context, s1, { timeoutMs: 2_000, permit: permitFor(adapter, s1) }),
+      );
+      await fake.deliver({
+        esm_class: 0x04,
+        short_message: `id:${acc.providerMessageId} sub:001 dlvrd:001 submit date:2612031000 done date:2612031001 stat:DELIVRD err:000 text:SecretMsg`,
+        receipted_message_id: acc.providerMessageId,
+        message_state: 2,
+      });
+      await until(() => diagnostics.entries().length === 1, 2_000, 'diagnostic recorded');
+      expect(diagnostics.entries()[0]).toMatchObject({
+        trust: 'informational_only',
+        correlationStatus: 'matched',
+        matchedSubmissionId: subId1,
+        providerMessageId: acc.providerMessageId,
+        observedKind: 'delivered',
+      });
+      expect(JSON.stringify(diagnostics.entries())).not.toContain('SecretMsg');
+      expect(JSON.stringify(diagnostics.entries())).not.toContain('9000000001');
+
+      // Unknown outcome (unanswered submit_sm): settles TIMEOUT/local, NEVER resends!
+      fake.script({ kind: 'silent' });
+      const callsBefore = fake.submits.length;
+      const s2 = submitFixture(RECIPIENT, '01900000-0000-7000-8000-0000000000f2');
+      const unknownRes = rejected(
+        await adapter.send(context, s2, { timeoutMs: 1_000, permit: permitFor(adapter, s2) }),
+      );
+      expect(unknownRes.failure.category).toBe('TIMEOUT');
+      expect(fake.submits.length - callsBefore).toBe(1);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
   });
 });

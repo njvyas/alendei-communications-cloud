@@ -122,11 +122,70 @@ describe('buildSmppRuntime (R-2)', () => {
     );
     expect(kekElsewhere).toBeInstanceOf(SmppRuntimeConfigurationError);
     expect(kekElsewhere.message).toMatch(/PROVIDER_CREDENTIAL_KEK_REF must be a reference on/);
-    for (const e of [invalid, mismatch, missing, kekElsewhere]) {
+    const samePrev = attempt(() =>
+      buildSmppRuntime(config({ previousCredentialKekRef: KEK_REF }), secrets(), () => document()),
+    );
+    expect(samePrev).toBeInstanceOf(SmppRuntimeConfigurationError);
+    expect(samePrev.message).toMatch(/PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must differ/);
+
+    const selfCred = attempt(() =>
+      buildSmppRuntime(config({}), secrets(), () => document(KEK_REF)),
+    );
+    expect(selfCred).toBeInstanceOf(SmppRuntimeConfigurationError);
+    expect(selfCred.message).toMatch(/must not equal a key-encryption key reference/);
+
+    for (const e of [invalid, mismatch, missing, kekElsewhere, samePrev, selfCred]) {
       expect(e.message).not.toContain('smsc.example.test');
       expect(e.message).not.toContain('ACC_SMPP_TEST_BIND');
       expect(e.message).not.toContain('ACC_SMPP_TEST_KEK');
       expect(e.message).not.toContain(PROVIDER);
+    }
+  });
+
+  it('supports isolated KEK file trust plane, previousCredentialKekRef rotation, and cache invalidation', async () => {
+    const kekDir = mkdtempSync(join(tmpdir(), 'acc-kek-plane-'));
+    try {
+      const k1 = { kid: 'k-file-1', key: randomBytes(32) };
+      const k2 = { kid: 'k-file-2', key: randomBytes(32) };
+      const bindSecret = randomBytes(4).toString('hex');
+      const kekFile = join(kekDir, 'kek.env');
+      writeFileSync(
+        kekFile,
+        `ACC_SMPP_TEST_KEK=${k2.kid}:${k2.key.toString('hex')}\nACC_SMPP_TEST_KEK_PREV=${k1.kid}:${k1.key.toString('hex')}\n`,
+      );
+
+      // Plane A (`secrets`) holds ONLY the sealed ciphertext envelope, NOT the KEK!
+      let currentEnvelope = sealProviderCredential(k1, BIND_REF, bindSecret);
+      const planeASecrets: SecretsPort = {
+        backend: 'env',
+        resolve: async (reference) => {
+          if (reference !== BIND_REF) throw new Error('Plane A must not hold KEKs');
+          return currentEnvelope;
+        },
+      };
+      const runtime = buildSmppRuntime(
+        config({
+          previousCredentialKekRef: 'env:ACC_SMPP_TEST_KEK_PREV',
+          credentialKekFile: kekFile,
+        }),
+        planeASecrets,
+        () => document(),
+      );
+      expect((await runtime.bindSecrets.resolve(BIND_REF)).reveal()).toBe(bindSecret);
+
+      // Re-seal under new key in Plane B (`kek.env`), invalidate, and verify clean rotation.
+      const k3 = { kid: 'k-file-3', key: randomBytes(32) };
+      const rotatedSecret = randomBytes(4).toString('hex');
+      writeFileSync(
+        kekFile,
+        `ACC_SMPP_TEST_KEK=${k3.kid}:${k3.key.toString('base64url')}\nACC_SMPP_TEST_KEK_PREV=${k2.kid}:${k2.key.toString('hex')}\n`,
+      );
+      currentEnvelope = sealProviderCredential(k3, BIND_REF, rotatedSecret);
+      runtime.bindSecrets.invalidate(BIND_REF);
+      (runtime.bindSecrets as { invalidateAll?: () => void }).invalidateAll?.();
+      expect((await runtime.bindSecrets.resolve(BIND_REF)).reveal()).toBe(rotatedSecret);
+    } finally {
+      rmSync(kekDir, { recursive: true, force: true });
     }
   });
 });

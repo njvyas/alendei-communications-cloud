@@ -1,76 +1,60 @@
-# Sealed provider credentials (R-1)
+# Sealed provider credentials (`accpc2` — R-1 Security Remediation)
 
-Status: proposed with its implementation, 03-Dec-2026. Under the CTO remediation authorisation of 03-Dec-2026, item R-1. Not merged; not deployed.
+Status: security-hardened specification (03-Dec-2026) superseding `accpc1`.
 
 ## 1. Problem
-- SMPP v3.4 limits the bind password to 8 printable characters (§4.1.1, `provider-adapters/smpp/session.ts`).
-- The only implemented secrets backend (`env`) refuses any value shorter than 32 characters (`secrets/env-secrets.adapter.ts`; `SECURITY.md` §3).
-- So no valid SMPP password could be supplied at all.
+- SMPP v3.4 limits the bind password to 1–8 printable ASCII characters (§4.1.1, `provider-adapters/smpp/session.ts`).
+- The environment secrets backend (`secrets/env-secrets.adapter.ts`, `SECURITY.md` §3) refuses any value shorter than 32 characters.
+- Plaintext provider credentials must never be stored in configuration, logs, or databases, and the global `>= 32` policy must remain unrelaxed.
 
-The authorisation sets three constraints:
-- the global secrets policy must not be weakened;
-- no credential may be stored in plaintext;
-- the mechanism must be provider-neutral.
-
-## 2. Design
-A provider credential is stored only as a **sealed envelope**:
+## 2. Envelope Format (`accpc2`)
 
 ```
-accpc1.<iv>.<ciphertext>.<tag>      each part base64url, no padding
+accpc2.<kid>.<iv>.<ciphertext>.<tag>
 ```
 
 | Property | Value |
 |---|---|
-| Cipher | AES-256-GCM, 12-byte random IV per seal, 16-byte tag |
-| Additional authenticated data | `accpc1\n<reference>`: the envelope opens only under the exact reference it was sealed for, so envelopes cannot be swapped between providers |
-| Key-encryption key (KEK) | 32 random bytes, configured as base64/base64url (43–44 characters), named by the secrets reference `PROVIDER_CREDENTIAL_KEK_REF` |
-| Credential size | 1–256 UTF-8 bytes; protocol limits are applied by the adapter (SMPP: at most 8 printable ASCII characters) |
-| Envelope size | always more than 32 characters, so it satisfies the unchanged global policy |
+| Version prefix | `accpc2` (legacy unpadded `accpc1.*` envelopes are rejected as `not_sealed` to prevent length-leakage downgrade) |
+| Key identifier (`kid`) | Lower-case key id `[a-z0-9][a-z0-9_-]{0,31}` from `<kid>:<key>`, `--kek-id`, or non-secret deterministic `k_<sha256[0..12]>` fingerprint |
+| Cipher & framing | AES-256-GCM over a **fixed-length 258-byte zero-padded frame** (`uint16BE(len) \|\| utf8_bytes \|\| 0x00*`) so ciphertext length (`344` base64url chars) never reveals whether the secret is 1, 8, or 256 bytes |
+| IV & Tag | 12-byte random IV (`16` b64url chars) per seal; 16-byte GCM tag (`22` b64url chars) |
+| Additional authenticated data | `accpc2\n<kid>\n<reference>` — cryptographically binds envelope version, key version, and exact `<backend>:<locator>` reference |
+| KEK formats | Exact 32 bytes encoded as canonical 64-char hex (`openssl rand -hex 32`), 44-char base64, or 43-char base64url (mixed alphabets, non-zero trailing pad bits, and whitespace refused); optional `<kid>:` prefix |
+| Memory hygiene | Transient plaintext, 258-byte padded frame, stdin chunk, and decoded 32-byte KEK `Buffer`s are zeroised in `finally` (`withDecodedKeks`); immutable V8 heap JS `string` values cannot be scrubbed in userland, so OS core dumps (`RLIMIT_CORE=0`) and Node inspector must remain disabled |
 
-### Resolution path (`secrets/provider-credential.ts`)
-1. Both references (credential and KEK) must be `<backend>:<locator>` and name the configured backend; otherwise the request fails closed before any lookup (M2-AR-5).
-2. `SecretsPort.resolve(credentialRef)` returns the envelope. The global policy applies unchanged.
-3. `SecretsPort.resolve(PROVIDER_CREDENTIAL_KEK_REF)` returns the KEK. The global policy applies unchanged.
-4. The envelope is opened in memory into a `ResolvedCredential`, which renders as `[REDACTED]` in JSON, string and inspect form.
-5. Anything other than an envelope is refused (`not_sealed`). **Plaintext provider credentials are accepted from no backend.**
+## 3. KEK Trust-Plane Separation & Rotation (`CR-6`)
 
-The 60-second cache and explicit invalidation (M2-AR-4) are unchanged. Errors are fixed codes (`kek_unavailable`, `kek_invalid`, `not_sealed`, `unseal_failed` and the existing ones) and never carry a reference, value, key or envelope (M2-AR-2).
+### Why Same-Plane `env` Storage Is Only a QA Compensating Control
+If both the sealed envelope (`env:SMPP_BIND_PASSWORD`) and the active KEK (`env:PROVIDER_CREDENTIAL_KEK`) live in the same `deploy/release.env` file and container `process.env`, any dump of `release.env` or `/proc/<pid>/environ` yields both ciphertext and key together. Single-plane `env` storage satisfies the `>= 32` length invariant syntactically, **not** cryptographic separation at rest.
 
 ### Sealing (`cli/provider-credential-seal.ts`)
-`npm run provider-credential:seal -w @acc/api -- --reference <backend:locator> --secret-stdin`
-- The credential is read from a pipe only, at most 1 KiB. Arguments, prompts and the environment are refused. An unexpected argument is reported by flag name only, never with its value.
+`npm run provider-credential:seal -w @acc/api -- --reference <backend:locator> --secret-stdin [--kek-id <kid>] [--protocol smpp]`
+- The credential is read from a pipe only, at most 1 KiB (`SEAL_STDIN_MAX_BYTES = 1024`). Arguments, prompts and the environment are refused. An unexpected argument is reported by flag name only (`--flag=(value withheld)`), never with its value.
 - The credential's reference may not be the KEK's own reference. The resolver refuses that too.
-- The KEK is resolved exactly as the service resolves it.
+- The KEK is resolved exactly as the service resolves it; transient KEK and stdin buffers are zeroised in `finally`.
 - stdout carries only the envelope. Errors are fixed messages.
 
-## 3. What this does and does not protect
-| Threat | Effect |
-|---|---|
-| Credential copied from an environment dump, a config diff, a support bundle or a log of `release.env` alone | Not disclosed: only the envelope is there |
-| Envelope moved to another provider's reference | Refused (AAD binding) |
-| Envelope altered | Refused (GCM tag) |
-| Plaintext entered by mistake in place of an envelope | Refused (`not_sealed`); nothing binds |
-| Attacker holding **both** the envelope and the KEK, or the running process memory | **Not protected.** This is the residual risk |
+### Required Separation Model
+`resolveProviderCredential` and `ProviderCredentialCache` (`secrets/provider-credential.ts`) accept an optional independent `kekSecrets?: SecretsPort` separate from the `secrets` port holding envelopes:
+- **Target production/staged deployment:** Envelopes reside in Plane A (`secrets`: DB reference -> KMS/Vault secret manager or config store), while `PROVIDER_CREDENTIAL_KEK_REF` (and `PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF`) reside in Plane B (`kekSecrets`: KMS/HSM unwrap, Vault Transit, or separate root-only tmpfs secret mount). Compromise of Plane A alone reveals only fixed-length `accpc2` ciphertexts.
+- **Temporary QA pilot posture (`SECRETS_BACKEND=env`):** Set `PROVIDER_CREDENTIAL_KEK_FILE` to a separate root-owned `mode 600` file mounted independently from `release.env` so `SmppRuntimeModule` loads an isolated `kekSecrets` port rather than reading KEKs from `process.env`, forbid `docker compose config` in shared outputs, disable core dumps, and rotate/purge post-pilot.
 
-**Residual risk and required custody.** With the `env` backend, the KEK is also an environment value. The control is only meaningful if the KEK is held apart from `release.env`: a separate env file, readable by root only, under owner custody, excluded from routine copies of `release.env`. A managed backend (ADR-017, backend not yet selected) removes this risk without changing the envelope format.
+### Zero-Downtime Rotation (`current` + `previous` KEK + Cache Invalidation)
+1. Provision the new KEK under a distinct `<kid>` (e.g. `k2026-12:<hex>`), move the outgoing KEK to `previousKekReference`, and deploy/signal `invalidateAll()`.
+2. Envelopes sealed under either `currentKek` or `previousKek` open transparently by matching `accpc2.<kid>.*`.
+3. Re-seal credentials under the new `kid` via:
+   ```bash
+   printf '%s' "$PW" | npm run provider-credential:seal -w @acc/api -- \
+     --reference env:SMPP_QA_BIND --kek-id k2026-12 --protocol smpp --secret-stdin
+   ```
+4. Once no active envelope references the old `kid`, remove `previousKekReference` and invoke `ProviderCredentialCache.invalidateAll()`.
+5. `ProviderCredentialCache.invalidate(ref)` evicts both the in-cache `ResolvedCredential` and the underlying `SecretsPort.invalidate?.(ref)` cache (`EnvSecretsAdapter.cache` no longer pins rotated values permanently).
 
-## 4. Operating procedure (QA pilot)
-1. The owner generates a KEK (32 random bytes, base64) and stores it under its own reference in the separate, root-only env file.
-2. The authorised provisioner pipes the provider credential into the sealing command on the host that holds the KEK, and places the envelope under the credential's reference.
-3. The credential is never sent by chat or e-mail, and never placed in a commit, ticket or evidence file.
-4. **Rotation of the credential:** seal the new value and replace the envelope; a refused bind invalidates the cache at once.
-5. **Rotation of the KEK:** reseal every envelope under the new KEK, then switch `PROVIDER_CREDENTIAL_KEK_REF`. There is no dual-KEK window in this version.
+## 4. Migrating Legacy `accpc1` Envelopes
+- **Hard break, no implicit fallback:** `unsealProviderCredential` and `resolveProviderCredential` strictly reject any `accpc1.*` string with `not_sealed`. No dual-version decoder is provided or permitted, because `accpc1` leaked exact secret length (critically fatal for 1–8 character SMPP passwords) and lacked `kid`-addressed rotation.
+- **Cutover requirement:** Before enabling `SMPP_ADAPTER_ENABLED=true`, operators must re-seal every provider credential from source using `provider-credential:seal --reference <ref> --kek-id <kid> --protocol smpp --secret-stdin` to produce a `344`-char padded `accpc2.<kid>.*` envelope.
 
-## 5. Unchanged and not waived
-- `EnvSecretsAdapter` and its 32-character minimum are unchanged, and tested as unchanged in `provider-credential-seal.spec.ts`.
-- ADR-017 M2-AR-1 (claim-bound database read) and M2-AR-3 (two-person lifecycle) remain open and mandatory before commercial use. There is no `provider_credentials` table.
-- The SMPP bind-time resolution deviation (27-Nov-2026) is unchanged.
-
-## 6. Tests
-- `secrets/provider-credential-seal.spec.ts` covers:
-  - round trip, fresh IV per seal, AAD binding, tampering, wrong key, non-envelopes, size limits and key decoding;
-  - error messages free of secrets;
-  - the global policy unchanged: a plaintext 8-character value is still refused, and its envelope is accepted.
-- `secrets/provider-credential.spec.ts` covers sealed-only resolution, KEK failures by code, and cache behaviour.
-- `cli/provider-credential-seal.spec.ts` covers argument refusal, stdin-only input and fixed error messages.
-- `provider-adapters/smpp/smpp-am1.spec.ts` covers bind against the fake SMSC with a sealed credential. The redaction sweep also excludes the KEK and envelopes.
+## 5. Unchanged & Open Requirements
+- `EnvSecretsAdapter` still enforces `value.length >= 32` and refuses `SECRETS_BACKEND=env` when `APP_ENV=production`.
+- `ADR-017` `M2-AR-1` (claim-bound database lookup) and `M2-AR-3` (two-person lifecycle) remain open and mandatory before commercial production launch.

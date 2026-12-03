@@ -846,5 +846,54 @@ describe('validateEnv', () => {
         }).join('\n'),
       ).toMatch(/at most 10/);
     });
+
+    it('validates PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF and PROVIDER_CREDENTIAL_KEK_FILE safely', () => {
+      const env = validateEnv({
+        ...STAGING,
+        ...SMPP_ON,
+        PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF: 'env:ACC_PROVIDER_CREDENTIAL_KEK_PREV',
+        PROVIDER_CREDENTIAL_KEK_FILE: '/etc/acc/kek.env',
+      });
+      expect(env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF).toBe('env:ACC_PROVIDER_CREDENTIAL_KEK_PREV');
+      expect(env.PROVIDER_CREDENTIAL_KEK_FILE).toBe('/etc/acc/kek.env');
+
+      expect(
+        problemsOf({
+          ...STAGING,
+          PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF: 'env:ACC_PROVIDER_CREDENTIAL_KEK_PREV',
+        }).join('\n'),
+      ).toMatch(/PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF requires PROVIDER_CREDENTIAL_KEK_REF/);
+
+      expect(
+        problemsOf({
+          ...STAGING,
+          ...SMPP_ON,
+          PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF: SMPP_ON.PROVIDER_CREDENTIAL_KEK_REF,
+        }).join('\n'),
+      ).toMatch(/PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must differ/);
+
+      expect(
+        problemsOf({
+          ...STAGING,
+          ...SMPP_ON,
+          PROVIDER_CREDENTIAL_KEK_FILE: 'relative/kek.env',
+        }).join('\n'),
+      ).toMatch(/PROVIDER_CREDENTIAL_KEK_FILE: must be an absolute path/);
+
+      expect(
+        problemsOf({
+          ...MINIMAL_ENV,
+          ...RELEASE_POSTURE,
+          APP_ENV: 'production',
+          SECRETS_BACKEND: 'vault',
+          CORS_ORIGINS: 'https://console.example.com',
+          LOG_PRETTY: 'false',
+          DATABASE_SSL: 'true',
+          TRUSTED_PROXY_HOPS: '1',
+          DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
+          PROVIDER_CREDENTIAL_KEK_FILE: '/etc/acc/kek.env',
+        }).join('\n'),
+      ).toMatch(/PROVIDER_CREDENTIAL_KEK_FILE is a QA-only env-file control/);
+    });
   });
 });

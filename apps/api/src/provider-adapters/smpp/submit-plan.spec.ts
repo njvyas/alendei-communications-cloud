@@ -183,6 +183,11 @@ describe('planSmppSubmission (W1-2)', () => {
     ],
     ['a non-E.164 recipient', (s) => ({ ...s, recipient: '0919000' }), 'INVALID_RECIPIENT'],
     [
+      'a recipient with leading or trailing whitespace',
+      (s) => ({ ...s, recipient: ` ${RECIPIENT} ` }),
+      'INVALID_RECIPIENT',
+    ],
+    [
       'a priced segment count that differs',
       (s) => ({ ...s, sms: { ...s.sms!, segments: 2 } }),
       'CONFIGURATION_ERROR',

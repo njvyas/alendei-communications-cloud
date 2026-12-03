@@ -736,6 +736,7 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
     ['not on the list', [PERMITTED], '+919000000002'],
     ['with no list at all (fail closed)', [], PERMITTED],
     ['not an E.164 number', [PERMITTED], 'simulator:test-recipient'],
+    ['carrying leading or trailing whitespace', [PERMITTED], ` ${PERMITTED} `],
   ])(
     'a recipient %s is refused INVALID_RECIPIENT (local); the adapter is never called',
     async (_n, permitted, recipient) => {
@@ -768,6 +769,7 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
   it('refuses a malformed or over-long permitted list at construction, without quoting a number (review R9-F4)', () => {
     for (const permitted of [
       [PERMITTED.slice(1)],
+      [` ${PERMITTED}`],
       ['+91-900-000'],
       ['simulator:test-recipient'],
       Array.from({ length: 11 }, (_, i) => `+9190000000${String(i).padStart(2, '0')}`),

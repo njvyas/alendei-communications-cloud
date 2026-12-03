@@ -8,14 +8,9 @@ import {
 } from '../webhooks/simulator-webhook-key';
 import { CircuitAdmissions } from './circuit-admission';
 import { SimulatorAdapter } from './simulator.adapter';
+import { SmppReceiptDiagnosticStore } from './smpp/receipt-diagnostics';
 import { SmppAdapter } from './smpp/smpp.adapter';
-import {
-  SMPP_RUNTIME,
-  SmppLifecycle,
-  smppReceiptEvidence,
-  smppSessionLog,
-  type SmppRuntime,
-} from './smpp/smpp-runtime';
+import { SMPP_RUNTIME, SmppLifecycle, smppSessionLog, type SmppRuntime } from './smpp/smpp-runtime';
 import { ProviderSubmissionExecutor } from './submission-executor';
 import { RealSubmissionTimer, SUBMISSION_TIMER, type SubmissionTimer } from './submission-timer';
 
@@ -57,12 +52,27 @@ import { RealSubmissionTimer, SUBMISSION_TIMER, type SubmissionTimer } from './s
         metrics?: MetricsService,
       ) => {
         const smppLogger = new Logger('SmppAdapter');
+        const receiptDiagnostics = new SmppReceiptDiagnosticStore({
+          onPersist: (entry) =>
+            smppLogger.log({
+              msg: 'smpp informational receipt',
+              evidence: 'smpp_receipt_informational',
+              ...entry,
+            }),
+        });
         const smpp = new SmppAdapter({
           providers: smppRuntime.providers,
           bindSecrets: smppRuntime.bindSecrets,
           // R-3(b): no signed HTTP receipt profile is accepted, so this is never called.
           receiptKeys: () => Promise.reject(new Error('no SMPP receipt keys are configured')),
-          onReceipt: smppReceiptEvidence(smppLogger),
+          // R-9: enforce the configured E.164 allow-list inside the adapter as well as the executor.
+          recipientPolicy: {
+            mode: 'allowlist',
+            recipients: config.realProviderPermittedRecipients,
+            requireLeadingPlus: true,
+          },
+          // D-6: bounded, redacted, informational-only correlation diagnostics (never writes delivery status).
+          receiptDiagnostics,
           log: smppSessionLog(smppLogger),
         });
         smppLifecycle.attach(
