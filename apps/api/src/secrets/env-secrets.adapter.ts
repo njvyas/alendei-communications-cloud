@@ -1,9 +1,14 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 
 import { parseSecretReference, SecretResolutionError, type SecretsPort } from './secrets.port';
 
+export interface EnvSecretsAdapterOptions {
+  readonly now?: () => number;
+  readonly ttlMs?: number;
+}
+
 /**
- * Development/test secrets backend: resolves `env:VAR_NAME` from the process
+ * Development/test/QA secrets backend: resolves `env:VAR_NAME` from the process
  * environment.
  *
  * This backend is rejected at startup when `APP_ENV=production`
@@ -14,11 +19,25 @@ import { parseSecretReference, SecretResolutionError, type SecretsPort } from '.
 export class EnvSecretsAdapter implements SecretsPort {
   readonly backend = 'env';
 
-  private readonly cache = new Map<string, string>();
+  private readonly cache = new Map<string, { readonly at: number; readonly value: string }>();
+  private readonly now: () => number;
+  private readonly ttlMs: number | null;
+
+  constructor(@Optional() options?: EnvSecretsAdapterOptions) {
+    this.now = options?.now ?? (() => Date.now());
+    this.ttlMs =
+      options?.ttlMs !== undefined && Number.isFinite(options.ttlMs) && options.ttlMs >= 0
+        ? options.ttlMs
+        : null;
+  }
 
   async resolve(reference: string): Promise<string> {
+    const now = this.now();
     const cached = this.cache.get(reference);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && (this.ttlMs === null || now - cached.at < this.ttlMs)) {
+      return cached.value;
+    }
+    this.cache.delete(reference);
 
     const { backend, locator } = parseSecretReference(reference);
     if (backend !== this.backend) {
@@ -39,7 +58,19 @@ export class EnvSecretsAdapter implements SecretsPort {
       );
     }
 
-    this.cache.set(reference, value);
+    if (this.ttlMs === null || this.ttlMs > 0) {
+      this.cache.set(reference, { at: now, value });
+    }
     return value;
+  }
+
+  /** Drops one cached environment resolution (`CR-6`). */
+  invalidate(reference: string): void {
+    this.cache.delete(reference);
+  }
+
+  /** Drops all cached environment resolutions. */
+  invalidateAll(): void {
+    this.cache.clear();
   }
 }

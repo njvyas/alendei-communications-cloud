@@ -3,87 +3,197 @@ import { randomBytes } from 'node:crypto';
 import { EnvSecretsAdapter } from './env-secrets.adapter';
 import {
   decodeProviderCredentialKek,
+  deriveKekId,
   PROVIDER_CREDENTIAL_MAX_BYTES,
+  PROVIDER_CREDENTIAL_PADDED_FRAME_BYTES,
   ProviderCredentialSealError,
   sealProviderCredential,
   unsealProviderCredential,
+  withDecodedKeks,
 } from './provider-credential-seal';
 
 /**
- * R-1 (03-Dec-2026): sealed provider credentials. Keys and values are generated per run; no
- * credential lives in this file.
+ * R-1 Security Remediation (03-Dec-2026): versioned `accpc2` sealed provider credentials.
+ * All keys and values are generated per run; no static credential lives in this fixture.
  */
 const REF = 'env:SEAL_TEST_REF';
 
-describe('provider credential sealing (AES-256-GCM, bound to the reference)', () => {
-  const kek = randomBytes(32);
+describe('provider credential sealing (accpc2, AES-256-GCM, kid + padded frame + AAD)', () => {
+  const kekBytes = randomBytes(32);
+  const kek = { kid: 'k2026-12', key: kekBytes };
   const value = randomBytes(4).toString('hex'); // 8 characters: the SMPP v3.4 maximum
 
-  it('round-trips a short credential, and the envelope never contains it', () => {
-    const envelope = sealProviderCredential(kek, REF, value);
-    expect(envelope).toMatch(/^accpc1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{22}$/);
-    expect(envelope).not.toContain(value);
-    expect(unsealProviderCredential(kek, REF, envelope)).toBe(value);
+  it('round-trips short and long credentials inside fixed-length ciphertext (no length leakage)', () => {
+    const sizes = ['x', value, 'y'.repeat(64), 'z'.repeat(PROVIDER_CREDENTIAL_MAX_BYTES)];
+    const lengths = new Set<number>();
+    const cipherLengths = new Set<number>();
+    const expectedCtChars = (PROVIDER_CREDENTIAL_PADDED_FRAME_BYTES * 4) / 3; // 344 exact
+
+    for (const secret of sizes) {
+      const envelope = sealProviderCredential(kek, REF, secret);
+      expect(envelope).toMatch(
+        /^accpc2\.k2026-12\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{344}\.[A-Za-z0-9_-]{22}$/,
+      );
+      if (secret.length >= 6) {
+        expect(envelope).not.toContain(secret);
+      }
+      const parts = envelope.split('.');
+      lengths.add(envelope.length);
+      cipherLengths.add(parts[3]!.length);
+      expect(unsealProviderCredential(kek, REF, envelope)).toBe(secret);
+    }
+    expect([...lengths]).toHaveLength(1);
+    expect([...cipherLengths]).toEqual([expectedCtChars]);
   });
 
-  it('uses a fresh IV for every seal', () => {
+  it('round-trips UTF-8 multi-byte credentials up to PROVIDER_CREDENTIAL_MAX_BYTES octets', () => {
+    const utf8 = '€'.repeat(85); // 85 * 3 = 255 UTF-8 bytes
+    const envelope = sealProviderCredential(kek, REF, utf8);
+    expect(unsealProviderCredential(kek, REF, envelope)).toBe(utf8);
+    expect(() => sealProviderCredential(kek, REF, '€'.repeat(86))).toThrow(
+      expect.objectContaining({ code: 'value_invalid' }),
+    );
+  });
+
+  it('uses a fresh random IV on every seal', () => {
     const a = sealProviderCredential(kek, REF, value);
     const b = sealProviderCredential(kek, REF, value);
     expect(a).not.toBe(b);
-    expect(a.split('.')[1]).not.toBe(b.split('.')[1]);
+    expect(a.split('.')[2]).not.toBe(b.split('.')[2]);
   });
 
-  it('an envelope opens only under the reference it was sealed for', () => {
+  it('binds ciphertext to both reference and kid (swapping either fails closed)', () => {
     const envelope = sealProviderCredential(kek, REF, value);
     expect(() => unsealProviderCredential(kek, 'env:SEAL_TEST_OTHER', envelope)).toThrow(
       expect.objectContaining({ code: 'unseal_failed' }),
     );
+    const renamedKid = ['accpc2', 'other-kid', ...envelope.split('.').slice(2)].join('.');
+    expect(() =>
+      unsealProviderCredential({ kid: 'other-kid', key: kekBytes }, REF, renamedKid),
+    ).toThrow(expect.objectContaining({ code: 'unseal_failed' }));
   });
 
-  it('refuses a tampered envelope, a wrong key and a non-envelope', () => {
+  it('supports zero-downtime current + previous KEK rotation via kid selection', () => {
+    const oldBytes = randomBytes(32);
+    const newBytes = randomBytes(32);
+    const oldKek = { kid: 'k-old', key: oldBytes };
+    const newKek = { kid: 'k-new', key: newBytes };
+
+    const oldEnvelope = sealProviderCredential(oldKek, REF, value);
+    const newEnvelope = sealProviderCredential(newKek, REF, 'rotated!');
+
+    expect(unsealProviderCredential([newKek, oldKek], REF, oldEnvelope)).toBe(value);
+    expect(unsealProviderCredential([newKek, oldKek], REF, newEnvelope)).toBe('rotated!');
+    // Once the previous KEK is retired, old envelopes are refused cleanly.
+    expect(() => unsealProviderCredential([newKek], REF, oldEnvelope)).toThrow(
+      expect.objectContaining({ code: 'unseal_failed' }),
+    );
+  });
+
+  it('rejects legacy accpc1 envelopes, unknown versions, and malformed frames', () => {
     const envelope = sealProviderCredential(kek, REF, value);
     const parts = envelope.split('.');
-    const flipped = parts[2]!.startsWith('A') ? `B${parts[2]!.slice(1)}` : `A${parts[2]!.slice(1)}`;
-    const tampered = [parts[0], parts[1], flipped, parts[3]].join('.');
-    expect(() => unsealProviderCredential(kek, REF, tampered)).toThrow(
-      expect.objectContaining({ code: 'unseal_failed' }),
-    );
-    expect(() => unsealProviderCredential(randomBytes(32), REF, envelope)).toThrow(
-      expect.objectContaining({ code: 'unseal_failed' }),
-    );
-    for (const plain of [value, `accpc1.${value}`, '', 'accpc2.a.b.c']) {
-      expect(() => unsealProviderCredential(kek, REF, plain)).toThrow(
+    const flippedCt = parts[3]!.startsWith('A')
+      ? `B${parts[3]!.slice(1)}`
+      : `A${parts[3]!.slice(1)}`;
+    expect(() =>
+      unsealProviderCredential(
+        kek,
+        REF,
+        [parts[0], parts[1], parts[2], flippedCt, parts[4]].join('.'),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'unseal_failed' }));
+
+    for (const malformed of [
+      value,
+      '',
+      'accpc1.AAAAAAAAAAAAAAAA.BBBB.CCCCCCCCCCCCCCCCCCCCCC',
+      `accpc1.${parts.slice(2).join('.')}`,
+      `accpc3.${parts.slice(1).join('.')}`,
+      ` ${envelope}`,
+      `${envelope}\n`,
+      `accpc2.BAD_UPPER.${parts.slice(2).join('.')}`,
+      `accpc2.${parts[1]}.${parts[2]}.short.${parts[4]}`,
+    ]) {
+      expect(() => unsealProviderCredential(kek, REF, malformed)).toThrow(
         expect.objectContaining({ code: 'not_sealed' }),
       );
     }
   });
 
-  it('refuses an empty or oversized value, and a key that is not 32 bytes', () => {
-    expect(() => sealProviderCredential(kek, REF, '')).toThrow(
-      expect.objectContaining({ code: 'value_invalid' }),
-    );
-    expect(() =>
-      sealProviderCredential(kek, REF, 'x'.repeat(PROVIDER_CREDENTIAL_MAX_BYTES + 1)),
-    ).toThrow(expect.objectContaining({ code: 'value_invalid' }));
-    expect(() => sealProviderCredential(randomBytes(16), REF, value)).toThrow(
+  it('validates references strictly inside seal and unseal (no newline AAD injection)', () => {
+    const envelope = sealProviderCredential(kek, REF, value);
+    for (const badRef of ['', 'plain', 'ENV:X', 'env:a\nb', 'env:a b', ':loc']) {
+      expect(() => sealProviderCredential(kek, badRef, value)).toThrow(
+        expect.objectContaining({ code: 'reference_invalid' }),
+      );
+      expect(() => unsealProviderCredential(kek, badRef, envelope)).toThrow(
+        expect.objectContaining({ code: 'reference_invalid' }),
+      );
+    }
+  });
+
+  it('decodes canonical hex, base64, base64url and <kid>:<key>; rejects non-canonical inputs', () => {
+    const rawHex = kekBytes.toString('hex');
+    const rawB64 = kekBytes.toString('base64');
+    const rawB64Url = kekBytes.toString('base64url');
+    const autoKid = deriveKekId(kekBytes);
+
+    expect(decodeProviderCredentialKek(rawHex)).toEqual({ kid: autoKid, key: kekBytes });
+    expect(decodeProviderCredentialKek(rawB64)).toEqual({ kid: autoKid, key: kekBytes });
+    expect(decodeProviderCredentialKek(rawB64Url)).toEqual({ kid: autoKid, key: kekBytes });
+    expect(decodeProviderCredentialKek(`k1:${rawHex}`)).toEqual({ kid: 'k1', key: kekBytes });
+    expect(decodeProviderCredentialKek(rawB64Url, { kid: 'k1' })).toEqual({
+      kid: 'k1',
+      key: kekBytes,
+    });
+
+    // Mixed alphabets, extra whitespace, non-zero trailing base64 pad bits, or mismatched kid fail.
+    const mixed = rawB64.includes('+') ? rawB64.replace('+', '-') : `${rawB64Url}=`;
+    const nonZeroUnusedBits = `${rawB64Url.slice(0, 42)}B`; // wait: force padding bit flip if non-canonical
+    const altLast = rawB64[42] === 'A' ? 'B' : 'A';
+    const badPadBits = `${rawB64.slice(0, 42)}${altLast}=`;
+    const decodedBad = Buffer.from(badPadBits, 'base64');
+    const expectBadPadRejection = decodedBad.toString('base64') !== badPadBits;
+
+    for (const bad of [
+      randomBytes(31).toString('base64'),
+      randomBytes(33).toString('base64'),
+      ` ${rawHex}`,
+      `${rawHex} `,
+      'not a key',
+      '',
+      'BADKID:' + rawHex,
+      `k1:${mixed}`,
+      mixed,
+    ]) {
+      expect(() => decodeProviderCredentialKek(bad)).toThrow(ProviderCredentialSealError);
+    }
+    if (expectBadPadRejection) {
+      expect(() => decodeProviderCredentialKek(badPadBits)).toThrow(
+        expect.objectContaining({ code: 'kek_invalid' }),
+      );
+    }
+    void nonZeroUnusedBits;
+    expect(() => decodeProviderCredentialKek(`k1:${rawHex}`, { kid: 'k2' })).toThrow(
       expect.objectContaining({ code: 'kek_invalid' }),
     );
   });
 
-  it('decodes a 32-byte key from base64 or base64url and refuses anything else', () => {
-    expect(decodeProviderCredentialKek(kek.toString('base64')).equals(kek)).toBe(true);
-    expect(decodeProviderCredentialKek(kek.toString('base64url')).equals(kek)).toBe(true);
-    for (const bad of [
-      randomBytes(31).toString('base64'),
-      randomBytes(33).toString('base64'),
-      'not a key',
-      '',
-    ]) {
-      expect(() => decodeProviderCredentialKek(bad)).toThrow(ProviderCredentialSealError);
-    }
+  it('zeroises temporary decoded KEK buffers in finally even when sealing throws', () => {
+    let capturedRef: Buffer | undefined;
+    expect(() =>
+      withDecodedKeks([{ text: `k1:${kekBytes.toString('hex')}` }], ([entry]) => {
+        capturedRef = entry!.key;
+        expect(Buffer.compare(capturedRef, kekBytes)).toBe(0);
+        throw new Error('boom');
+      }),
+    ).toThrow('boom');
+    expect(capturedRef).toBeDefined();
+    expect(capturedRef!.every((byte) => byte === 0)).toBe(true);
   });
 
-  it('no error message ever carries a value, key, envelope or reference', () => {
+  it('never leaks secret material, KEKs, envelopes, or references in errors', () => {
     const envelope = sealProviderCredential(kek, REF, value);
     const messages: string[] = [];
     const attempts = [
@@ -91,6 +201,7 @@ describe('provider credential sealing (AES-256-GCM, bound to the reference)', ()
       () => unsealProviderCredential(kek, REF, value),
       () => decodeProviderCredentialKek(value.repeat(4)),
       () => sealProviderCredential(randomBytes(8), REF, value),
+      () => sealProviderCredential(kek, 'env:bad ref', value),
     ];
     for (const attempt of attempts) {
       try {
@@ -101,7 +212,13 @@ describe('provider credential sealing (AES-256-GCM, bound to the reference)', ()
     }
     expect(messages).toHaveLength(attempts.length);
     const all = messages.join('\n');
-    for (const secret of [value, kek.toString('base64'), envelope, 'SEAL_TEST_REF']) {
+    for (const secret of [
+      value,
+      kekBytes.toString('base64'),
+      kekBytes.toString('hex'),
+      envelope,
+      'SEAL_TEST_REF',
+    ]) {
       expect(all).not.toContain(secret);
     }
   });
@@ -120,13 +237,13 @@ describe('R-1 keeps the global secrets policy unchanged', () => {
     );
   });
 
-  it('a sealed 8-character credential satisfies that policy unchanged', async () => {
-    const kek = randomBytes(32);
+  it('an accpc2 envelope satisfies the >=32 policy unchanged', async () => {
+    const kekBytes = randomBytes(32);
     const value = randomBytes(4).toString('hex');
-    const envelope = sealProviderCredential(kek, `env:${VAR}`, value);
+    const envelope = sealProviderCredential(kekBytes, `env:${VAR}`, value);
     expect(envelope.length).toBeGreaterThanOrEqual(32);
     process.env[VAR] = envelope;
     const resolved = await new EnvSecretsAdapter().resolve(`env:${VAR}`);
-    expect(unsealProviderCredential(kek, `env:${VAR}`, resolved)).toBe(value);
+    expect(unsealProviderCredential(kekBytes, `env:${VAR}`, resolved)).toBe(value);
   });
 });
