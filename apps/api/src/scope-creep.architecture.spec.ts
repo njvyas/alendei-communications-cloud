@@ -1244,6 +1244,13 @@ const CATEGORIES: Category[] = [
         'parseSmppDeliveryReceipt',
       ],
       'apps/api/src/provider-adapters/smpp/profile.ts': ['registeredDelivery'],
+      // R-1/D-6 security remediation: redacted informational-only deliver_sm diagnostic persistence
+      // (never mutates messages.delivery_status, message_attempts.delivery_status, or billing).
+      'apps/api/src/provider-adapters/smpp/receipt-diagnostics.ts': [
+        'NormalizedDeliveryEventKind',
+        'delivered',
+        'dlr-text',
+      ],
       'apps/api/src/provider-adapters/smpp/session.ts': [
         'SmppInboundDeliverSm',
         'dlr-text',
