@@ -112,8 +112,11 @@ export function isIngressUrl(url: string | undefined | null): boolean {
  */
 export function redactIngressPath<T extends string | undefined | null>(url: T): T {
   if (typeof url !== 'string' || !isIngressUrl(url)) return url;
-  const path = url.split(/[?#]/, 1)[0]!;
-  if (isIngressHeaderRoute(url)) return path as T;
+  const path = requestPathOnly(url);
+  // WR-1 (review of e0d228c, F-1): the form is decided on the path. On the full URL, a URL-form
+  // request whose query ends in `/webhooks/providers` looked like the header form and its path —
+  // key included — was returned unredacted.
+  if (isIngressHeaderRoute(path)) return path as T;
   return path.replace(INGRESS_PATH, `$1${INGRESS_KEY_PLACEHOLDER}`) as T;
 }
 

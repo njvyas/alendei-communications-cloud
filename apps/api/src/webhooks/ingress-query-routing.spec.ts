@@ -100,6 +100,21 @@ describe('WR-1: a query string never routes an ordinary request into the ingress
     expect(Buffer.isBuffer(result.request.body)).toBe(true);
   });
 
+  it('a header-form POST with such a query is still read raw', async () => {
+    const result = await run('POST', '/api/v1/webhooks/providers?next=/webhooks/providers', 'x');
+    expect(result.next).toBe(true);
+    expect(Buffer.isBuffer(result.request.body)).toBe(true);
+  });
+
+  it('an extra-segment ingress POST with such a query is still refused with the uniform 404', async () => {
+    const result = await run(
+      'POST',
+      '/api/v1/webhooks/providers/k/x?next=/webhooks/providers',
+      'x',
+    );
+    expect(result).toMatchObject({ next: false, status: 404 });
+  });
+
   it('a GET on the ingress path is still refused with the uniform 404 (control)', async () => {
     const result = await run('GET', '/api/v1/webhooks/providers/k');
     expect(result).toMatchObject({ next: false, status: 404 });
@@ -113,6 +128,29 @@ describe('WR-1: labels and redaction', () => {
       { setAttribute: (k, v) => (attributes[k] = v), updateName: () => undefined },
       { url: '/api/v1/webhooks/providers/k?next=/webhooks/providers', method: 'POST' },
     );
+    expect(attributes['http.route']).toBe(INGRESS_ROUTE_TEMPLATE);
+  });
+
+  // Review of e0d228c, F-1: the header-form test on the FULL URL made a URL-form request whose
+  // query or fragment ends in `/webhooks/providers` look like the header form, so its path was
+  // returned with the key in it.
+  const SENTINEL = 'wr1-key-sentinel-7f3a';
+  it.each([
+    `/api/v1/webhooks/providers/${SENTINEL}?next=/webhooks/providers`,
+    `/api/v1/webhooks/providers/${SENTINEL}?next=/webhooks/providers/`,
+    `/api/v1/webhooks/providers/${SENTINEL}#/webhooks/providers`,
+    `/API/V1/WEBHOOKS/PROVIDERS/${SENTINEL}?n=/WEBHOOKS/PROVIDERS`,
+  ])('the key never survives redaction: %s', (url) => {
+    const redacted = redactIngressPath(url);
+    expect(redacted).not.toContain(SENTINEL);
+    expect(redacted).toMatch(/\/webhooks\/providers\/:providerKey$/i);
+    const attributes: Record<string, string> = {};
+    const names: string[] = [];
+    redactIngressSpan(
+      { setAttribute: (k, v) => (attributes[k] = v), updateName: (n) => names.push(n) },
+      { url, method: 'POST' },
+    );
+    expect(JSON.stringify({ attributes, names })).not.toContain(SENTINEL);
     expect(attributes['http.route']).toBe(INGRESS_ROUTE_TEMPLATE);
   });
 
