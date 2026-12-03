@@ -3,6 +3,7 @@ import {
   SMPP_RUNTIME_CONFIG_MAX_BYTES,
   SMPP_RUNTIME_CONFIG_MAX_PROVIDERS,
 } from './runtime-config';
+import { SmppAdapter, SmppReceiptProfileUnavailable } from './smpp.adapter';
 
 /**
  * R-2 (03-Dec-2026): the SMPP runtime document is parsed strictly and its errors never quote a
@@ -34,6 +35,10 @@ const doc = (patch: Record<string, unknown> = {}, entry: Record<string, unknown>
 function expectNoValues(errors: readonly string[]) {
   const all = errors.join('\n');
   for (const v of Object.values(SENTINEL)) expect(all).not.toContain(v);
+  // Fragments, so a partial or case-changed echo is caught too.
+  for (const v of ['sentinel-7c1e', 'sent7c1e', 'ACC_SMPP_SENTINEL', '7C1E', '0007c1']) {
+    expect(all.toLowerCase()).not.toContain(v.toLowerCase());
+  }
 }
 
 describe('parseSmppRuntimeConfig (R-2)', () => {
@@ -60,6 +65,21 @@ describe('parseSmppRuntimeConfig (R-2)', () => {
     ['an unknown profile key', doc({}, { smpp: profile({ password: 'pw-sentinel' }) })],
     ['a provider id that is not a UUID', doc({}, { providerId: 'acme' })],
     ['an invalid profile value', doc({}, { smpp: profile({ port: 0 }) })],
+    // Review R2-F2: the sentinels themselves in invalid positions.
+    ['an invalid host', doc({}, { smpp: profile({ host: `${SENTINEL.host}/path?q=1` }) })],
+    [
+      'an over-long systemId',
+      doc({}, { smpp: profile({ systemId: `${SENTINEL.systemId}x`.repeat(4) }) }),
+    ],
+    [
+      'a credentialRef without a backend',
+      doc({}, { smpp: profile({ credentialRef: SENTINEL.credentialRef.slice(4) }) }),
+    ],
+    ['an upper-case provider id', doc({}, { providerId: SENTINEL.providerId.toUpperCase() })],
+    [
+      'a sentinel as an unknown key name',
+      doc({}, { smpp: profile({ [SENTINEL.credentialRef.slice(4)]: 1 }) }),
+    ],
   ])('refuses %s, without quoting any value', (_name, text) => {
     const r = parseSmppRuntimeConfig(text);
     expect(r.ok).toBe(false);
@@ -92,5 +112,28 @@ describe('parseSmppRuntimeConfig (R-2)', () => {
     const big = parseSmppRuntimeConfig(' '.repeat(SMPP_RUNTIME_CONFIG_MAX_BYTES + 1));
     expect(big.ok).toBe(false);
     expect(parseSmppRuntimeConfig('[]').ok).toBe(false);
+  });
+
+  it('R-3(b): an adapter built from a parsed document has no trusted receipt path (review R2-F2)', async () => {
+    const r = parseSmppRuntimeConfig(doc());
+    if (!r.ok) throw new Error('expected a valid document');
+    const receiptKeys = jest.fn(() => Promise.reject(new Error('never asked')));
+    const adapter = new SmppAdapter({
+      providers: r.providers,
+      bindSecrets: { resolve: () => Promise.reject(new Error('n/a')), invalidate: () => undefined },
+      receiptKeys,
+    });
+    const context = {
+      providerId: SENTINEL.providerId,
+      adapterKey: 'smpp',
+      channel: 'sms' as const,
+      capabilities: {},
+    };
+    await expect(adapter.verifyWebhook(context, {} as never)).rejects.toBeInstanceOf(
+      SmppReceiptProfileUnavailable,
+    );
+    expect(() => adapter.parseWebhook(context, {} as never)).toThrow(SmppReceiptProfileUnavailable);
+    expect(receiptKeys).not.toHaveBeenCalled();
+    await adapter.closeAll();
   });
 });

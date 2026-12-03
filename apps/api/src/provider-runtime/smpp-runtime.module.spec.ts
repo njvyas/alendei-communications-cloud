@@ -114,9 +114,18 @@ describe('buildSmppRuntime (R-2)', () => {
       buildSmppRuntime(config({ credentialKekRef: undefined }), secrets(), () => document()),
     );
     expect(missing.message).toMatch(/PROVIDER_CREDENTIAL_KEK_REF/);
-    for (const e of [invalid, mismatch, missing]) {
+    // Review R2-F1: a KEK reference on another backend is refused at start-up.
+    const kekElsewhere = attempt(() =>
+      buildSmppRuntime(config({ credentialKekRef: 'vault:ACC_SMPP_TEST_KEK' }), secrets(), () =>
+        document(),
+      ),
+    );
+    expect(kekElsewhere).toBeInstanceOf(SmppRuntimeConfigurationError);
+    expect(kekElsewhere.message).toMatch(/PROVIDER_CREDENTIAL_KEK_REF must be a reference on/);
+    for (const e of [invalid, mismatch, missing, kekElsewhere]) {
       expect(e.message).not.toContain('smsc.example.test');
       expect(e.message).not.toContain('ACC_SMPP_TEST_BIND');
+      expect(e.message).not.toContain('ACC_SMPP_TEST_KEK');
       expect(e.message).not.toContain(PROVIDER);
     }
   });

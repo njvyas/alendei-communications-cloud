@@ -37,6 +37,11 @@ function unknownKeys(value: Record<string, unknown>, allowed: readonly string[])
   return Object.keys(value).filter((k) => !allowed.includes(k));
 }
 
+/** Replaces every single-quoted segment of a validator message with `'(withheld)'`. */
+function withholdQuoted(message: string): string {
+  return message.replace(/'[^']*'/g, "'(withheld)'");
+}
+
 /** Parses and validates the document text. */
 export function parseSmppRuntimeConfig(text: string): SmppRuntimeConfigResult {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > SMPP_RUNTIME_CONFIG_MAX_BYTES) {
@@ -92,7 +97,9 @@ export function parseSmppRuntimeConfig(text: string): SmppRuntimeConfigResult {
     }
     const validation = validateSmppProfile(entry.smpp);
     if (!validation.profile) {
-      for (const e of validation.errors) errors.push(`${at}.smpp: ${e}`);
+      // The profile validator quotes unknown key names; a mistyped secret could be one, so
+      // every quoted segment is withheld here (review R2-F2). Location and rule remain.
+      for (const e of validation.errors) errors.push(`${at}.smpp: ${withholdQuoted(e)}`);
       return;
     }
     if (typeof id === 'string' && UUID.test(id) && !providers.has(id)) {

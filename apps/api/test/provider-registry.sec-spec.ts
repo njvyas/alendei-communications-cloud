@@ -698,7 +698,8 @@ describe('Phase 2.1 provider and channel registry', () => {
         .expect(422);
       expect(unknown.body.error).toMatchObject({
         code: ERROR_CODES.PROVIDER_ADAPTER_UNKNOWN,
-        details: { adapterKeys: ['simulator'] },
+        // R-2 (03-Dec-2026): the generic SMPP adapter is registered (disabled by default).
+        details: { adapterKeys: ['simulator', 'smpp'] },
       });
       await call('post', tokens.platform!, '/providers')
         .send({ channelId: channels.sms, name: providerName(), adapterKey: 'Acme SMS' })

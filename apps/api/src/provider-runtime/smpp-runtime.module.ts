@@ -86,6 +86,18 @@ export function buildSmppRuntime(
       `${mismatched} credentialRef(s) name another secrets backend than SECRETS_BACKEND`,
     ]);
   }
+  // Review R2-F1: the key-encryption key is checked at start-up too, not at the first bind.
+  let kekBackend: string | null;
+  try {
+    kekBackend = parseSecretReference(credentialKekRef).backend;
+  } catch {
+    kekBackend = null;
+  }
+  if (kekBackend !== backend) {
+    throw new SmppRuntimeConfigurationError([
+      'PROVIDER_CREDENTIAL_KEK_REF must be a reference on the SECRETS_BACKEND backend',
+    ]);
+  }
   return Object.freeze({
     enabled: true,
     warmOnStart: config.dispatch.workerEnabled,

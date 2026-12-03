@@ -406,4 +406,18 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       ),
     ).toEqual([]);
   });
+
+  it('R-2 (review R2-F3): the SMPP runtime token, which carries the credential source, is named only by its definition, its deployment-plane provider and ProviderAdaptersModule', () => {
+    // SmppRuntimeModule is @Global, so this pin is what keeps any other module from injecting
+    // the credential source.
+    const users = files
+      .filter((f) => /\bSMPP_RUNTIME\b/.test(f.text))
+      .map((f) => f.rel)
+      .sort();
+    expect(users).toEqual([
+      'apps/api/src/provider-adapters/provider-adapters.module.ts',
+      'apps/api/src/provider-adapters/smpp/smpp-runtime.ts',
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts',
+    ]);
+  });
 });
