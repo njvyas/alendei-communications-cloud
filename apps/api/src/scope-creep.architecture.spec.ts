@@ -156,10 +156,20 @@ const CATEGORIES: Category[] = [
     forbids:
       'a worker/job harness or new messaging worker infrastructure (ADR-013 PD-1, ADR-004 D-5)',
     exceptions:
-      'Pre-existing: the hot-reload listener reconnect timer and an ioredis option. No queue, processor, cron, interval or job runner exists; `@nestjs/schedule` is a declared but unused dependency (pinned below). Phase 3.3: message_dispatch_queue table class and dispatcher worker (ADR-014 §9). B1 (first release, 20-Oct-2026): the in-process loop that runs that dispatcher (`DispatchWorker`, ADR-014 D18 — poll 1 s ±20 %, batch ≤ 10, lease 30 s) and its three configuration keys. It is a single setTimeout chain over the existing PostgreSQL queue: no queue library, job framework, cron or `@nestjs/schedule`. UI readiness (20-Oct-2026): the documentation-only `QueuedMessage` OpenAPI schema describing the existing `POST /messages` 202 body, and the `queued` value of the `GET /messages` `status` filter enum in the generated `metadata.ts`. Phase 7 PR 7-3 (owner approval 08-Nov-2026): the enqueue (`messageDispatchQueue`, the `queued` status) moved unchanged from `messages.service.ts` into the shared submission core (`messages/submission/`); no new queue, worker or behaviour. Phase 8C PR 8C-1 (owner-authorised 10-Nov-2026): the `schedule` entry-trigger kind of the journey graph contract and its validation. Vocabulary only: no scheduler, timer, poller or job exists in 8C-1; the journey runner is 8C-3, behind JOURNEY_RUNNER_ENABLED (default off). Phase 8C PR 8C-2 (owner-authorised 10-Nov-2026): the `journey_execution_queue` table (content-free claim rows shaped like `message_dispatch_queue`), which API enrolment fills and operator cancel/archive empty — **nothing claims it**: no runner, poller, timer or role other than `acc_app` exists for it — and the pure `nextJourneyScheduleFire` computation that stores the `next_fire_at` of a schedule trigger at activation (plus `SCHEDULE_ELAPSED`). No scheduler processes it; trigger processing is 8C-4. Phase 8C PR 8C-3 (owner-authorised 10-Nov-2026; 8C-3 started 14-Nov-2026): the journey runner (`JourneyRunner`, a single setTimeout chain with `scheduleNext`, as `DispatchWorker`; `JourneyRunnerService` claiming `journey_execution_queue` rows through `app_journey_claim`, its `workerId` and queue-row release/delete). **Off by default and refused at startup outside tests** (`JOURNEY_RUNNER_ENABLED`, `journeyRunnerProblems`); no queue library, cron or `@nestjs/schedule`; it processes waits, conditions, `update_contact`, exits and placeholders only, and never sends. Phase 8C PR 8C-4 (owner-authorised 10-Nov-2026; 8C-4 started 14-Nov-2026): scheduled-trigger firing (`JourneyTriggerProcessingService`: `claimSchedule`, `fireDueSchedules`, the definer `app_journey_claim_schedule`/`app_journey_enrol_scheduled`/`app_journey_finish_schedule`, the batch bounds and `JOURNEY_SCHEDULE_ERROR_CODES`) and its flag `JOURNEY_SCHEDULER_ENABLED`, run only inside the same disabled runner loop. **Off by default and refused at startup outside tests**; it enrols segment audiences into journeys and never sends. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, PHASE-8B-3-HANDOVER-Rev2 §6): the campaign executor and scheduler loop (`CampaignDispatchWorker`, a single setTimeout chain with `scheduleNext`, as `DispatchWorker`; `CampaignDispatchService` with its `workerId`, claiming `campaign_dispatch` rows through `app_campaign_claim` and starting due scheduled campaigns through `app_campaign_start_due` in bounded batches, `scheduledStartsPerCycle`), and the `scheduled_by_api_key_id` initiator column. **Off by default and refused at startup outside tests** (`CAMPAIGN_DISPATCH_ENABLED`, `campaignDispatchProblems`, which also requires billing enforcement); no queue library, cron or `@nestjs/schedule`.',
+      "Pre-existing: the hot-reload listener reconnect timer and an ioredis option. No queue, processor, cron, interval or job runner exists; `@nestjs/schedule` is a declared but unused dependency (pinned below). Phase 3.3: message_dispatch_queue table class and dispatcher worker (ADR-014 §9). B1 (first release, 20-Oct-2026): the in-process loop that runs that dispatcher (`DispatchWorker`, ADR-014 D18 — poll 1 s ±20 %, batch ≤ 10, lease 30 s) and its three configuration keys. It is a single setTimeout chain over the existing PostgreSQL queue: no queue library, job framework, cron or `@nestjs/schedule`. UI readiness (20-Oct-2026): the documentation-only `QueuedMessage` OpenAPI schema describing the existing `POST /messages` 202 body, and the `queued` value of the `GET /messages` `status` filter enum in the generated `metadata.ts`. Phase 7 PR 7-3 (owner approval 08-Nov-2026): the enqueue (`messageDispatchQueue`, the `queued` status) moved unchanged from `messages.service.ts` into the shared submission core (`messages/submission/`); no new queue, worker or behaviour. Phase 8C PR 8C-1 (owner-authorised 10-Nov-2026): the `schedule` entry-trigger kind of the journey graph contract and its validation. Vocabulary only: no scheduler, timer, poller or job exists in 8C-1; the journey runner is 8C-3, behind JOURNEY_RUNNER_ENABLED (default off). Phase 8C PR 8C-2 (owner-authorised 10-Nov-2026): the `journey_execution_queue` table (content-free claim rows shaped like `message_dispatch_queue`), which API enrolment fills and operator cancel/archive empty — **nothing claims it**: no runner, poller, timer or role other than `acc_app` exists for it — and the pure `nextJourneyScheduleFire` computation that stores the `next_fire_at` of a schedule trigger at activation (plus `SCHEDULE_ELAPSED`). No scheduler processes it; trigger processing is 8C-4. Phase 8C PR 8C-3 (owner-authorised 10-Nov-2026; 8C-3 started 14-Nov-2026): the journey runner (`JourneyRunner`, a single setTimeout chain with `scheduleNext`, as `DispatchWorker`; `JourneyRunnerService` claiming `journey_execution_queue` rows through `app_journey_claim`, its `workerId` and queue-row release/delete). **Off by default and refused at startup outside tests** (`JOURNEY_RUNNER_ENABLED`, `journeyRunnerProblems`); no queue library, cron or `@nestjs/schedule`; it processes waits, conditions, `update_contact`, exits and placeholders only, and never sends. Phase 8C PR 8C-4 (owner-authorised 10-Nov-2026; 8C-4 started 14-Nov-2026): scheduled-trigger firing (`JourneyTriggerProcessingService`: `claimSchedule`, `fireDueSchedules`, the definer `app_journey_claim_schedule`/`app_journey_enrol_scheduled`/`app_journey_finish_schedule`, the batch bounds and `JOURNEY_SCHEDULE_ERROR_CODES`) and its flag `JOURNEY_SCHEDULER_ENABLED`, run only inside the same disabled runner loop. **Off by default and refused at startup outside tests**; it enrols segment audiences into journeys and never sends. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, PHASE-8B-3-HANDOVER-Rev2 §6): the campaign executor and scheduler loop (`CampaignDispatchWorker`, a single setTimeout chain with `scheduleNext`, as `DispatchWorker`; `CampaignDispatchService` with its `workerId`, claiming `campaign_dispatch` rows through `app_campaign_claim` and starting due scheduled campaigns through `app_campaign_start_due` in bounded batches, `scheduledStartsPerCycle`), and the `scheduled_by_api_key_id` initiator column. **Off by default and refused at startup outside tests** (`CAMPAIGN_DISPATCH_ENABLED`, `campaignDispatchProblems`, which also requires billing enforcement); no queue library, cron or `@nestjs/schedule`. SMS Release 1 Wave 1 (owner authorisation B-1, 27-Nov-2026): `scheduleDeliveryTime`, the SMPP v3.4 submit_sm field `schedule_delivery_time` in the pure submission plan (always empty). No scheduler, timer or job. SMS R1 Wave 1 W1-6 (owner authorisation 27-Nov-2026): the same field under its library name in the SMPP transport. The session's keepalive, backoff and pause timers are per-connection timers, not a scheduler or job runner.",
     pattern: /[\w-]*(?:worker|queue|bullmq|processor|cron|setInterval|schedul|job)[\w-]*/gi,
     providerCodeOnly: false,
     pinned: {
+      // SMS R1 W1-2/W1-6 (B-1): the submit_sm schedule_delivery_time field (always empty) and its
+      // library name in the transport; no scheduler, timer service or job.
+      'apps/api/src/provider-adapters/smpp/smpp-transport.ts': [
+        'scheduleDeliveryTime',
+        'schedule_delivery_time',
+      ],
+      'apps/api/src/provider-adapters/smpp/submit-plan.ts': ['scheduleDeliveryTime'],
+      // R-2/R-8 (CTO authorisation 03-Dec-2026): the SMPP deployment plane reads the existing
+      // DISPATCH_WORKER_ENABLED flag to start sessions only where dispatch runs; no worker.
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts': ['workerEnabled'],
       'apps/api/src/campaigns/campaigns.controller.ts': [
         'Schedule',
         'ScheduleCampaignDto',
@@ -376,10 +386,14 @@ const CATEGORIES: Category[] = [
     key: 'routing',
     forbids: 'provider routing, failover, weights, priorities or canary (ADR-013 PD-4, PD-6)',
     exceptions:
-      'Pre-existing: HTTP error-status fallbacks and a tracing fallback; the approved routing-eligibility contract (`routingEligibility`, `PROVIDER_ADAPTER.md` §6h) and the advisory in-process candidate view (§3a.1). Neither routes or fails over. Phase 3.2: organization_provider_assignments priority column and constraints (ADR-014 §4, §17.1). Phase 3.3: message status "routing" and priority selection (ADR-014 §4, §9). Phase 3.4: same-channel WhatsApp fallback and candidate exhaustion (P3-D13, P3-D14, P3-D15, P3-D03). UI readiness (20-Oct-2026): the existing message status "routing" as a value of the `GET /messages` `status` filter enum in the generated `metadata.ts`; no routing behaviour.',
+      'Pre-existing: HTTP error-status fallbacks and a tracing fallback; the approved routing-eligibility contract (`routingEligibility`, `PROVIDER_ADAPTER.md` §6h) and the advisory in-process candidate view (§3a.1). Neither routes or fails over. Phase 3.2: organization_provider_assignments priority column and constraints (ADR-014 §4, §17.1). Phase 3.3: message status "routing" and priority selection (ADR-014 §4, §9). Phase 3.4: same-channel WhatsApp fallback and candidate exhaustion (P3-D13, P3-D14, P3-D15, P3-D03). UI readiness (20-Oct-2026): the existing message status "routing" as a value of the `GET /messages` `status` filter enum in the generated `metadata.ts`; no routing behaviour. SMS Release 1 Wave 1 (owner authorisation B-1, 27-Nov-2026): `priorityFlag`, the SMPP v3.4 submit_sm field `priority_flag` in the pure submission plan (always 0). No routing, failover or priority selection. SMS R1 Wave 1 W1-6 (owner authorisation 27-Nov-2026): the same field under its library name in the SMPP transport.',
     pattern: /[\w-]*(?:rout(?:er|ing)|failover|fallback|priorit|weight|canary)[\w-]*/gi,
     providerCodeOnly: false,
     pinned: {
+      // SMS R1 W1-2/W1-6 (B-1): the submit_sm priority_flag field (always 0) and its library name
+      // in the transport; no routing, failover or priority selection.
+      'apps/api/src/provider-adapters/smpp/smpp-transport.ts': ['priorityFlag', 'priority_flag'],
+      'apps/api/src/provider-adapters/smpp/submit-plan.ts': ['priorityFlag'],
       'apps/api/src/campaigns/campaigns.service.ts': ['routingPolicyId'],
       'apps/api/src/common/filters/all-exceptions.filter.ts': ['STATUS_CODE_FALLBACKS', 'fallback'],
       'apps/api/src/messages/dispatch/dispatcher.service.ts': [
@@ -449,11 +463,13 @@ const CATEGORIES: Category[] = [
     key: 'billing',
     forbids: 'billing or rating (ADR-013 PD-6)',
     exceptions:
-      "Pre-existing: the organization billing mode and policy fields (Phase 1C; no rating or charging) and the `estimateCost` interface member, which the simulator refuses (PD-6). ADR-015 R-13: `estimateCost` is also an abstract member of `GuardedProviderAdapter`, and the circuit-admission *ledger* is admission bookkeeping (issued → recorded), not a billing ledger. Phase 7 PR 7-1 (DECISIONS.md §1zi, owner-authorised 08-Nov-2026): the ledger and billing-account foundation — the four inert billing and pricing permission keys and their role grants, the ledger partition maintenance (owner-only creation after db:migrate and by the operator command, the shared verdict, the read-only API startup verification and its metrics, the lock class), the attempt FK the 0045 index guard admits, and the financial-table exemption. No billing route, enforcement, rating, account creation or money movement. Phase 7 PR 7-2 (owner-authorised 08-Nov-2026; OD-P-1 to OD-P-3): the pricing catalogue (rate cards, versions, rules, provider cost rates, assignments) with its platform-scope administration API, audit actions and query models, and the evaluation attempt FK the 0045 guard admits. Rating is database-only and executable by no application role; no reservation, settlement or ledger posting. Phase 7 PR 7-4 (owner-authorised 09-Nov-2026; D-4, D-74-1 to D-74-4): funds reservation at submission behind BILLING_ENFORCEMENT_ENABLED — the reservation service (sole caller of app_message_reserve, the only billing function the application role may execute), the core's last step, the conditional mandatory key, the five billing error codes and the message units and billing snapshot. No settlement, release, charge, account creation or money movement. Phase 7 PR 7-5 (owner-authorised 09-Nov-2026): dispatcher settlement — charges on confirmed accepted chains, provider cost for attempts that reached the provider, releases at every terminal site, per-attempt top-ups before the provider call — through three acc_dispatch-only functions, gated on the message's billing_enforced. No account creation, recharge, refund, invoice or operator money movement. Phase 7 PR 7-6c (owner-authorised 09-Nov-2026; D-76-1, D-76-3, D-76c-1, O-1, O-2, C-1, C-2): operator resolution of unknown outcomes — request, approve and reject a charge or write-off under dual control, through acc_app-only SECURITY DEFINER functions that post through the ledger writer's operator-charge mode; the dual-control threshold setting and its startup log; the resolution audit actions, error codes and metric. No account creation, recharge, refund or invoice. Phase 7 PR 7-6d-1 (owner-authorised 09-Nov-2026; D-76d-1, D-76d-4): billing-account administration — empty wallet and credit-account provisioning, credit-limit changes and freeze/unfreeze under dual control, through acc_app-only SECURITY DEFINER functions; platform reads; audit actions, error codes and metric. No ledger fact, recharge, refund or invoice. Phase 7 PR 7-6d-2 (owner-authorised 09-Nov-2026; D-76d-1 to D-76d-5): wallet recharge — a dual-controlled, evidence-bound request recording money received off-system as one ledger fact through the writer's recharge branch, its approval refusals, and tenant visibility of recharge entries (amount and time only). No refund, reversal, adjustment, payment integration or invoice. Phase 7 PR 7-7a (owner-authorised 10-Nov-2026): the read-only `billing:reconcile` operator command and its checks C-1 to C-6 — one READ ONLY transaction as the schema owner that reports only; no write, repair, resolution, ledger change, route or migration. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, OD-8B3-3): the campaign executor maps the shared core's billing refusal codes to an automatic campaign pause (`billing_account`, `insufficient_funds`, a pause reason CHECKed by 0068) or a retry (`BILLING_BUSY`); refusal codes only, no billing logic.",
+      "Pre-existing: the organization billing mode and policy fields (Phase 1C; no rating or charging) and the `estimateCost` interface member, which the simulator refuses (PD-6). ADR-015 R-13: `estimateCost` is also an abstract member of `GuardedProviderAdapter`, and the circuit-admission *ledger* is admission bookkeeping (issued → recorded), not a billing ledger. Phase 7 PR 7-1 (DECISIONS.md §1zi, owner-authorised 08-Nov-2026): the ledger and billing-account foundation — the four inert billing and pricing permission keys and their role grants, the ledger partition maintenance (owner-only creation after db:migrate and by the operator command, the shared verdict, the read-only API startup verification and its metrics, the lock class), the attempt FK the 0045 index guard admits, and the financial-table exemption. No billing route, enforcement, rating, account creation or money movement. Phase 7 PR 7-2 (owner-authorised 08-Nov-2026; OD-P-1 to OD-P-3): the pricing catalogue (rate cards, versions, rules, provider cost rates, assignments) with its platform-scope administration API, audit actions and query models, and the evaluation attempt FK the 0045 guard admits. Rating is database-only and executable by no application role; no reservation, settlement or ledger posting. Phase 7 PR 7-4 (owner-authorised 09-Nov-2026; D-4, D-74-1 to D-74-4): funds reservation at submission behind BILLING_ENFORCEMENT_ENABLED — the reservation service (sole caller of app_message_reserve, the only billing function the application role may execute), the core's last step, the conditional mandatory key, the five billing error codes and the message units and billing snapshot. No settlement, release, charge, account creation or money movement. Phase 7 PR 7-5 (owner-authorised 09-Nov-2026): dispatcher settlement — charges on confirmed accepted chains, provider cost for attempts that reached the provider, releases at every terminal site, per-attempt top-ups before the provider call — through three acc_dispatch-only functions, gated on the message's billing_enforced. No account creation, recharge, refund, invoice or operator money movement. Phase 7 PR 7-6c (owner-authorised 09-Nov-2026; D-76-1, D-76-3, D-76c-1, O-1, O-2, C-1, C-2): operator resolution of unknown outcomes — request, approve and reject a charge or write-off under dual control, through acc_app-only SECURITY DEFINER functions that post through the ledger writer's operator-charge mode; the dual-control threshold setting and its startup log; the resolution audit actions, error codes and metric. No account creation, recharge, refund or invoice. Phase 7 PR 7-6d-1 (owner-authorised 09-Nov-2026; D-76d-1, D-76d-4): billing-account administration — empty wallet and credit-account provisioning, credit-limit changes and freeze/unfreeze under dual control, through acc_app-only SECURITY DEFINER functions; platform reads; audit actions, error codes and metric. No ledger fact, recharge, refund or invoice. Phase 7 PR 7-6d-2 (owner-authorised 09-Nov-2026; D-76d-1 to D-76d-5): wallet recharge — a dual-controlled, evidence-bound request recording money received off-system as one ledger fact through the writer's recharge branch, its approval refusals, and tenant visibility of recharge entries (amount and time only). No refund, reversal, adjustment, payment integration or invoice. Phase 7 PR 7-7a (owner-authorised 10-Nov-2026): the read-only `billing:reconcile` operator command and its checks C-1 to C-6 — one READ ONLY transaction as the schema owner that reports only; no write, repair, resolution, ledger change, route or migration. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, OD-8B3-3): the campaign executor maps the shared core's billing refusal codes to an automatic campaign pause (`billing_account`, `insufficient_funds`, a pause reason CHECKed by 0068) or a retry (`BILLING_BUSY`); refusal codes only, no billing logic. SMS R1 Wave 1 W1-7 (owner authorisation B-1, 27-Nov-2026): the generic SMPP adapter's `estimateCost`, refused like the simulator's (PD-6); no cost is computed or recorded by it.",
     pattern:
       /[\w-]*(?:billing|rating|ledger|invoice|wallet|tariff|estimate_?cost|charge|pricing|price)[\w-]*/gi,
     providerCodeOnly: false,
     pinned: {
+      // SMS R1 W1-7 (B-1): the SMPP adapter refuses estimateCost, as the simulator does (PD-6).
+      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts': ['estimateCost'],
       // Phase 7 PR 7-1: the BillingModule registration (startup check only, no routes).
       'apps/api/src/app.module.ts': ['BillingModule', 'billing'],
       'apps/api/src/billing/billing.module.ts': [
@@ -1198,11 +1214,78 @@ const CATEGORIES: Category[] = [
     key: 'lifecycle',
     forbids: 'the message lifecycle \u2014 messages, attempts, delivery, webhooks (ADR-013 PD-3)',
     exceptions:
-      'Pre-existing: the `checkStatus`/`parseWebhook` interface members, which the simulator refuses (PD-6) and `GuardedProviderAdapter` declares abstract (ADR-015 R-13), a role description and a forbidden metric label name. Phase 3.3: message attempts table and lifecycle status (ADR-014 §4, §9.2). UI readiness (20-Oct-2026): the `MessageAttemptResponse` contract type and the documentation-only `MessageAttempt` OpenAPI schema, describing the attempts `GET /messages/:id` already returns. Phase 5.0 PR-A (owner authorisation 07-Nov-2026; design spec Rev 2 §B–§D, implementation plan T1–T5): the delivery axis (`message_delivery_status`, delivery columns, write-once `provider_message_id`), the `webhook_events` table and its outcome enum, the provider ingress-key hash columns and kill switch, the `acc_delivery` principal (role, session variables, reconcile entry, optional pool behind `DELIVERY_WEBHOOKS_ENABLED`, default off), the delivery contracts and capability validators, the ingress-administration audit actions and the M2 concurrent-index barrier and runner. Schema, contracts and safeguards only: no route, controller, ingestion service, timer or worker exists until PR-C, and ingress stays disabled until OD-19 is verified. Phase 5.0 PR-B (implementation plan T6–T7): the dispatcher settlement writes the provider message id and initial delivery status and applies held receipts under the message-then-attempt lock order; the shared delivery rules and writer (`messages/delivery/`), reused by the PR-C ingestion; the simulator `verifyWebhook`/`parseWebhook`, its receipt format and signed-request factory; the `delivery_receipts`/`simulator_delivery` capability validation; and forward-fix migration 0047 (acc_dispatch visibility of the receipts it settles). Still no route, controller, timer or worker. Phase 5.0 PR-C (implementation plan T8-T9): the provider webhook ingress (`webhooks/`: one public route, disabled unless DELIVERY_WEBHOOKS_ENABLED, raw-body capture on that path only, rate limits, adapter verification and parsing, per-event insert-or-count, ingestion as acc_delivery through the shared delivery writer, log and span redaction of the key) and the ingress-key administration endpoints and resolver facts (migration 0048). No outbound webhook, timer, worker or event publishing. Phase 5.0 PR-D (implementation plan T10): read-only exposure of the delivery axis: `deliveryStatus`/`deliveredAt`/`readAt` on the message and attempt responses, the optional `deliveryStatus` list filter, the additive usage `delivery` block and their OpenAPI schemas; and (owner decision 07-Nov-2026) the platform-support dispatch `deliveryStatus` filter with migration 0049, which recreates the definer `app_platform_support_dispatch_diagnostics` with one optional parameter and unchanged result shape, security and grants. No write path, route or provider reference (OD-9: platform-staff-only, not returned) is added. Phase 5.0 PR-E (implementation plan T11-T12; owner decisions 07-Nov-2026): the header form of the ingress route (the same pipeline; key in `X-Acc-Webhook-Ingress-Key`, redacted) and the operator simulator trigger (`POST /providers/:id/simulator/delivery-events`, simulator providers only, platform `providers.test_send`, posting signed simulator receipts through the ingress over loopback; the escalation-race fixture is test-only). No timer, worker, outbound client to any non-loopback destination, real adapter or migration. Phase 8A (07-Nov-2026): genuine contact activity timeline derives persisted message delivery outcomes (`message_delivered`, `deliveredAt`, `deliveryStatus`). Phase 7 PR 7-7a (owner-authorised 10-Nov-2026): `billing:reconcile` reads message attempts, their billing facts and the delivery status read-only, to check charges and provider costs; no write. Phase 8C PR 8C-1 (owner-authorised 10-Nov-2026): the journey graph contract names the `message.delivered` trigger event and outcome, and the placeholder `webhook` action node (owner decision 3: placeholder only; no outbound HTTP). Vocabulary only: nothing reads or writes delivery state or calls out. Phase 8C PR 8C-3: the runner records the `webhook` placeholder node as `stubbed` and performs nothing (owner decision 3); no outbound HTTP. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, Rev 2 §6.4): campaign progress derived on read from the messages of the campaign (`delivery_status` delivered/undelivered); read only, nothing writes delivery state.',
+      "Pre-existing: the `checkStatus`/`parseWebhook` interface members, which the simulator refuses (PD-6) and `GuardedProviderAdapter` declares abstract (ADR-015 R-13), a role description and a forbidden metric label name. Phase 3.3: message attempts table and lifecycle status (ADR-014 §4, §9.2). UI readiness (20-Oct-2026): the `MessageAttemptResponse` contract type and the documentation-only `MessageAttempt` OpenAPI schema, describing the attempts `GET /messages/:id` already returns. Phase 5.0 PR-A (owner authorisation 07-Nov-2026; design spec Rev 2 §B–§D, implementation plan T1–T5): the delivery axis (`message_delivery_status`, delivery columns, write-once `provider_message_id`), the `webhook_events` table and its outcome enum, the provider ingress-key hash columns and kill switch, the `acc_delivery` principal (role, session variables, reconcile entry, optional pool behind `DELIVERY_WEBHOOKS_ENABLED`, default off), the delivery contracts and capability validators, the ingress-administration audit actions and the M2 concurrent-index barrier and runner. Schema, contracts and safeguards only: no route, controller, ingestion service, timer or worker exists until PR-C, and ingress stays disabled until OD-19 is verified. Phase 5.0 PR-B (implementation plan T6–T7): the dispatcher settlement writes the provider message id and initial delivery status and applies held receipts under the message-then-attempt lock order; the shared delivery rules and writer (`messages/delivery/`), reused by the PR-C ingestion; the simulator `verifyWebhook`/`parseWebhook`, its receipt format and signed-request factory; the `delivery_receipts`/`simulator_delivery` capability validation; and forward-fix migration 0047 (acc_dispatch visibility of the receipts it settles). Still no route, controller, timer or worker. Phase 5.0 PR-C (implementation plan T8-T9): the provider webhook ingress (`webhooks/`: one public route, disabled unless DELIVERY_WEBHOOKS_ENABLED, raw-body capture on that path only, rate limits, adapter verification and parsing, per-event insert-or-count, ingestion as acc_delivery through the shared delivery writer, log and span redaction of the key) and the ingress-key administration endpoints and resolver facts (migration 0048). No outbound webhook, timer, worker or event publishing. Phase 5.0 PR-D (implementation plan T10): read-only exposure of the delivery axis: `deliveryStatus`/`deliveredAt`/`readAt` on the message and attempt responses, the optional `deliveryStatus` list filter, the additive usage `delivery` block and their OpenAPI schemas; and (owner decision 07-Nov-2026) the platform-support dispatch `deliveryStatus` filter with migration 0049, which recreates the definer `app_platform_support_dispatch_diagnostics` with one optional parameter and unchanged result shape, security and grants. No write path, route or provider reference (OD-9: platform-staff-only, not returned) is added. Phase 5.0 PR-E (implementation plan T11-T12; owner decisions 07-Nov-2026): the header form of the ingress route (the same pipeline; key in `X-Acc-Webhook-Ingress-Key`, redacted) and the operator simulator trigger (`POST /providers/:id/simulator/delivery-events`, simulator providers only, platform `providers.test_send`, posting signed simulator receipts through the ingress over loopback; the escalation-race fixture is test-only). No timer, worker, outbound client to any non-loopback destination, real adapter or migration. Phase 8A (07-Nov-2026): genuine contact activity timeline derives persisted message delivery outcomes (`message_delivered`, `deliveredAt`, `deliveryStatus`). Phase 7 PR 7-7a (owner-authorised 10-Nov-2026): `billing:reconcile` reads message attempts, their billing facts and the delivery status read-only, to check charges and provider costs; no write. Phase 8C PR 8C-1 (owner-authorised 10-Nov-2026): the journey graph contract names the `message.delivered` trigger event and outcome, and the placeholder `webhook` action node (owner decision 3: placeholder only; no outbound HTTP). Vocabulary only: nothing reads or writes delivery state or calls out. Phase 8C PR 8C-3: the runner records the `webhook` placeholder node as `stubbed` and performs nothing (owner decision 3); no outbound HTTP. Phase 8B PR 8B-3b (owner-authorised 15-Nov-2026, Rev 2 §6.4): campaign progress derived on read from the messages of the campaign (`delivery_status` delivered/undelivered); read only, nothing writes delivery state. SMS Release 1 Wave 1 (owner authorisation B-1, 27-Nov-2026): the vendor-neutral signed HTTP receipt profile, verifier and parser (`provider-adapters/http-receipt/`, W1-5): the bodies of an adapter's `verifyWebhook`/`parseWebhook` over the existing Phase 5.0 contract types, called only through the existing ingress (no route, store or second trusted receipt pathway; the echoed client reference is required, H-1); and the SMPP vocabulary of `provider-adapters/smpp/` (W1-1 to W1-4): the submit_sm `registered_delivery` and `schedule_delivery_time` fields, the receipt-state and ESME_RDELIVERYFAILURE maps, and the deliver_sm receipt parser, whose result is informational only (owner decision D-6: no `kind` field, never input to the delivery writer, never billing evidence). No SMPP adapter, session or socket exists in Wave 1.",
     pattern:
       /[\w-]*(?:message_?attempt|webhook|deliver|dlr|checkStatus|parseWebhook|inbound_?message|conversation)[\w-]*/gi,
     providerCodeOnly: false,
     pinned: {
+      // SMS R1 Wave 1 (B-1, D-6): the signed HTTP receipt verifier/parser (W1-5) behind the SMPP
+      // adapter SMS R1 Wave 1 W1-6 to W1-8 (owner authorisation 27-Nov-2026): the SMPP transport and session acknowledge deliver_sm and record its parsed receipt as informational only (D-6; never the delivery writer, never billing), and the generic SMPP adapter (`smpp`, not registered in Wave 1) exposes `verifyWebhook`/`parseWebhook` only by delegating to the signed HTTP receipt verifier (D-5, H-1) and refuses `checkStatus`.'s verifyWebhook/parseWebhook (W1-7), and the SMPP receipt vocabulary of the planner,
+      // transport, session and informational deliver_sm parser (W1-1 to W1-6).
+      'apps/api/src/provider-adapters/http-receipt/http-receipt.ts': [
+        'MalformedWebhookElementReason',
+        'NormalizedDeliveryEvent',
+        'ParsedWebhookElement',
+        'ParsedWebhookRequest',
+        'RawWebhookRequest',
+        'VerifiedWebhook',
+        'WEBHOOK_MAX_EVENTS_PER_REQUEST',
+        'WebhookVerification',
+        'simulator-webhook',
+      ],
+      'apps/api/src/provider-adapters/http-receipt/profile.ts': [
+        'NormalizedDeliveryEventKind',
+        'WEBHOOK_REPLAY_WINDOW_SECONDS',
+        'delivered',
+        'undelivered',
+      ],
+      'apps/api/src/provider-adapters/smpp/dlr-text.ts': [
+        'NormalizedDeliveryEventKind',
+        'SMPP_ESM_CLASS_DELIVERY_RECEIPT',
+        'SmppDeliverSmReceiptInput',
+        'delivered',
+        'parseSmppDeliveryReceipt',
+      ],
+      'apps/api/src/provider-adapters/smpp/profile.ts': ['registeredDelivery'],
+      'apps/api/src/provider-adapters/smpp/session.ts': [
+        'SmppInboundDeliverSm',
+        'dlr-text',
+        'onDeliverSm',
+        'parseSmppDeliveryReceipt',
+      ],
+      // R-3(b) (03-Dec-2026): the informational receipt's `delivered` count, logged as test
+      // evidence only; it never reaches the delivery writer (D-6).
+      'apps/api/src/provider-adapters/smpp/smpp-runtime.ts': ['delivered'],
+      'apps/api/src/provider-adapters/smpp/smpp-transport.ts': [
+        'SmppInboundDeliverSm',
+        'deliver_sm',
+        'deliver_sm_handler',
+        'inboundDeliverSm',
+        'onDeliverSm',
+        'registeredDelivery',
+        'registered_delivery',
+        'scheduleDeliveryTime',
+        'schedule_delivery_time',
+      ],
+      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts': [
+        'ParsedWebhookRequest',
+        'RawWebhookRequest',
+        'VerifiedWebhook',
+        'WebhookVerification',
+        'checkStatus',
+        'parseWebhook',
+        'verifyWebhook',
+      ],
+      'apps/api/src/provider-adapters/smpp/status-map.ts': [
+        'ESME_RDELIVERYFAILURE',
+        'NormalizedDeliveryEventKind',
+        'delivered',
+        'undelivered',
+      ],
+      'apps/api/src/provider-adapters/smpp/submit-plan.ts': [
+        'registeredDelivery',
+        'scheduleDeliveryTime',
+      ],
       'apps/api/src/app.factory.ts': [
         'configureWebhookBodyParsing',
         'webhook-body-parsing',
@@ -2098,6 +2181,9 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       'organizations',
       'platform-support',
       'provider-adapters',
+      // R-2 (CTO authorisation 03-Dec-2026): the SMPP adapter's deployment plane (runtime
+      // document and credential source, by token); no worker, route or gateway.
+      'provider-runtime',
       'providers',
       'rbac',
       'redis',
@@ -2113,8 +2199,10 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
     ]);
   });
 
-  it('the only provider adapter is the simulator, and the adapter module holds nothing else', () => {
-    expect([...PROVIDER_ADAPTER_KEYS]).toEqual(['simulator']);
+  it('the provider adapters are the simulator and the generic SMPP adapter, and the adapter module holds nothing else', () => {
+    // R-2 (CTO authorisation 03-Dec-2026): the vendor-neutral SMPP adapter is registered, off by
+    // default and refused in production. No named-vendor adapter key exists.
+    expect([...PROVIDER_ADAPTER_KEYS]).toEqual(['simulator', 'smpp']);
     const adapterFiles = readdirSync(join(ROOT, 'apps/api/src/provider-adapters'))
       .filter((n) => n.endsWith('.ts') && !n.endsWith('.spec.ts'))
       .sort();
@@ -2128,6 +2216,55 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       'submission-executor.ts',
       'submission-timer.ts',
     ]);
+  });
+
+  it('SMPP networking stays inside the SMPP transport: one library importer, no other socket code (B-1)', () => {
+    // Owner authorisation B-1 (27-Nov-2026) and D-3: network and socket operations are confined
+    // to `provider-adapters/smpp/`, and within it to the ACC-owned transport, the only production
+    // importer of the SMPP library. The fake SMSC (test-only) and the wrapper's own spec are the
+    // only other importers; the fake is imported by specs alone. Every file under the backend
+    // sources is read here, specs and `test/` directories included.
+    const dir = join(ROOT, 'apps/api/src/provider-adapters');
+    const subdirs = readdirSync(dir)
+      .filter((n) => statSync(join(dir, n)).isDirectory())
+      .sort();
+    expect(subdirs).toEqual(['http-receipt', 'smpp']);
+
+    const everything = (d: string): string[] =>
+      readdirSync(d).flatMap((name) => {
+        const path = join(d, name);
+        if (statSync(path).isDirectory()) return everything(path);
+        return path.endsWith('.ts') ? [path] : [];
+      });
+    const all = ['apps/api/src', 'apps/api/test', 'packages/contracts/src', 'packages/db/src']
+      .flatMap((d) => everything(join(ROOT, d)))
+      .map((path) => ({ rel: relative(ROOT, path), text: readFileSync(path, 'utf8') }));
+    const importing = (specifier: RegExp) =>
+      all
+        .filter((f) =>
+          new RegExp(
+            `(?:\\bfrom\\s+|\\brequire\\s*\\(\\s*|\\bimport\\s*\\(\\s*|\\bjest\\.(?:do)?[mM]ock\\(\\s*)['"]${specifier.source}['"]`,
+          ).test(f.text),
+        )
+        .map((f) => f.rel)
+        .sort();
+
+    expect(importing(/@semyonf\/smpp/)).toEqual([
+      'apps/api/src/provider-adapters/smpp/smpp-transport.spec.ts',
+      'apps/api/src/provider-adapters/smpp/smpp-transport.ts',
+      'apps/api/src/provider-adapters/smpp/test/fake-smsc.ts',
+    ]);
+    expect(importing(/\.\/test\/fake-smsc/)).toEqual([
+      'apps/api/src/provider-adapters/smpp/smpp-am1.spec.ts',
+    ]);
+    const socketish =
+      /(?:\bfrom\s+|\brequire\s*\(\s*|\bimport\s*\(\s*)['"](?:node:)?(?:net|tls|dgram|http|https|http2)['"]|\bfetch\s*\(|\bnew\s+(?:Socket|WebSocket)\b|\bcreate(?:Connection|Server)\s*\(/;
+    expect(
+      files
+        .filter((f) => /^apps\/api\/src\/provider-adapters\/(?:http-receipt|smpp)\//.test(f.rel))
+        .filter((f) => socketish.test(f.text))
+        .map((f) => f.rel),
+    ).toEqual([]);
   });
 
   it('the migrations create exactly the Phase 0–3.3 tables: no outbox, job, message, attempt, webhook, billing, routing or SIEM table', () => {
@@ -2250,6 +2387,9 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       '@opentelemetry/resources',
       '@opentelemetry/sdk-node',
       '@opentelemetry/semantic-conventions',
+      // SMS R1 D-3 (owner decision 27-Nov-2026): the SMPP PDU codec and socket library, exact
+      // 1.8.0, imported only by `provider-adapters/smpp/smpp-transport.ts` (see the test above).
+      '@semyonf/smpp',
       '@types/cookie-parser',
       '@types/express',
       '@types/jest',

@@ -14422,8 +14422,8 @@
                 "message",
                 "identity",
                 "all",
-                "consent",
-                "profile"
+                "profile",
+                "consent"
               ],
               "type": "string"
             }
@@ -53237,8 +53237,8 @@
                 "message",
                 "identity",
                 "all",
-                "consent",
-                "profile"
+                "profile",
+                "consent"
               ],
               "type": "string"
             }

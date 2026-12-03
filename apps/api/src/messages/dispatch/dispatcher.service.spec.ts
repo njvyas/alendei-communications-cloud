@@ -168,6 +168,8 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
       payload?: Record<string, unknown>;
       /** `messages.billing_enforced` of the claimed message (default false). */
       billingEnforced?: boolean;
+      /** The admitted provider's adapter key (default the simulator). */
+      adapterKey?: string;
     },
   ) {
     const orgStatusQueue = Array.isArray(options?.orgStatuses)
@@ -182,7 +184,7 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
       capabilities: {},
       ticket: 'ticket-1',
       timeoutMs: 5000,
-      admission: {} as never,
+      admission: { adapterKey: options?.adapterKey ?? 'simulator' } as never,
     }));
     const stateStore = {
       admit: admitMock,
@@ -394,7 +396,13 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
       if (providerId === 'p-open-circuit') {
         return { admitted: false, state: 'open', generation: 1 } as never;
       }
-      return { admitted: true, state: 'closed', generation: 0 } as never;
+      // An admitted result always carries its admission (R-7 reads its adapter key).
+      return {
+        admitted: true,
+        state: 'closed',
+        generation: 0,
+        admission: { adapterKey: 'simulator' },
+      } as never;
     });
 
     const result = await service.processClaim(claim);
@@ -644,6 +652,39 @@ describe('DispatcherService provider lifecycle exclusion before admission (Issue
 
       expect(result.error ?? '').not.toMatch(/SMS_MULTIPART_NOT_ALLOWED/);
       expect(executor.execute).toHaveBeenCalledTimes(1);
+    });
+  });
+  // R-7 (03-Dec-2026): a simulator behaviour is a simulator-only variant. The executor refuses
+  // any variant for another adapter, so a real adapter must be executed with none.
+  describe('R-7: the simulator behaviour goes to the simulator only', () => {
+    const active = [
+      { id: 'opa-1', provider_id: 'p-1', priority: 1, provider_status: 'active' as const },
+    ];
+    const capabilityReads = (queries: { sql: string }[]) =>
+      queries.filter((q) => q.sql.includes("capability_key = 'simulator_behavior'")).length;
+
+    it('the simulator: its behaviour capability is read and passed (default SUCCESS)', async () => {
+      const { service, executor, queries } = makeDispatcherWithCandidates(active);
+
+      await service.processClaim(claim);
+
+      expect(capabilityReads(queries)).toBe(1);
+      expect(executor.execute).toHaveBeenCalledTimes(1);
+      expect((executor.execute as jest.Mock).mock.calls[0]).toHaveLength(3);
+      expect((executor.execute as jest.Mock).mock.calls[0][2]).toBe('SUCCESS');
+    });
+
+    it('a non-simulator adapter: no behaviour is read and none is passed', async () => {
+      const { service, executor, queries } = makeDispatcherWithCandidates(active, {
+        adapterKey: 'smpp',
+      });
+
+      const result = await service.processClaim(claim);
+
+      expect(result.outcome).toBe('accepted');
+      expect(capabilityReads(queries)).toBe(0);
+      expect(executor.execute).toHaveBeenCalledTimes(1);
+      expect((executor.execute as jest.Mock).mock.calls[0][2]).toBeUndefined();
     });
   });
 });
