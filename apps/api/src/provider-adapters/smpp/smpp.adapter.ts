@@ -3,9 +3,9 @@
  * owner authorisation B-1, 27-Nov-2026). Every vendor difference is profile data.
  *
  * It extends `GuardedProviderAdapter`, so it is reached only through a genuine submission
- * permit (ADR-015 R-13). Not registered in `ProviderAdaptersModule` and not in
- * `PROVIDER_ADAPTER_KEYS` in Wave 1: profiles are in memory only (owner decision D-2), and
- * activation follows capability validation (D-5, H-1).
+ * permit (ADR-015 R-13). R-2 (CTO authorisation 03-Dec-2026): registered in
+ * `ProviderAdaptersModule` and `PROVIDER_ADAPTER_KEYS`, off by default; its profiles come from
+ * the deployment plane's runtime document, held in memory (owner decision D-2: no table).
  *
  * Submission (`submit`): plan (`planSmppSubmission`) → for each part, `SmppSession.submit`,
  * in order, against one deadline. The result is classified so that nothing ambiguous is ever
@@ -61,18 +61,17 @@ import {
   type ProviderSubmissionResult,
   type RawWebhookRequest,
   RETRYABLE_FAILURE_CATEGORIES,
+  SMPP_ADAPTER_KEY,
   type VerifiedWebhook,
   type WebhookVerification,
 } from '@acc/contracts';
 
 import { type AdapterSubmitOptions, GuardedProviderAdapter } from '../circuit-admission';
 import { parseHttpReceipt, verifyHttpReceipt } from '../http-receipt/http-receipt';
-import type { HttpReceiptProfile } from '../http-receipt/profile';
-import type { SmppProfile } from './profile';
+import type { SmppBindSecretSource, SmppProviderConfig } from './smpp-config';
 import {
   REAL_SMPP_CLOCK,
   SMPP_MIN_SUBMIT_RESPONSE_MS,
-  type SmppBindSecret,
   type SmppReceiptRecord,
   SmppSession,
   type SmppSessionClock,
@@ -82,7 +81,7 @@ import { registerSmppVendorTlvs, type SmppConnector } from './smpp-transport';
 import { smppCommandStatusFailure } from './status-map';
 import { planSmppSubmission } from './submit-plan';
 
-export const SMPP_ADAPTER_KEY = 'smpp';
+export { SMPP_ADAPTER_KEY };
 
 /**
  * R-8 (03-Dec-2026): the adapter finishes this long before the executor's own timeout. The
@@ -109,17 +108,9 @@ export function assertSmppTimeoutRelationship(submissionTimeoutMs: number): void
   }
 }
 
-/** One provider's configuration: the SMPP profile and, for trusted receipts, the HTTP profile. */
-export interface SmppProviderConfig {
-  readonly smpp: SmppProfile;
-  readonly receipts?: HttpReceiptProfile;
-}
-
-/** The secrets module's bind-secret source (`ProviderCredentialCache` satisfies it). */
-export interface SmppBindSecretSource {
-  resolve(reference: string): Promise<SmppBindSecret>;
-  invalidate(reference: string): void;
-}
+// Configuration types live in `smpp-config.ts` (R-2), so the deployment plane can name them
+// without importing the adapter; re-exported here for existing callers.
+export type { SmppBindSecretSource, SmppProviderConfig } from './smpp-config';
 
 export interface SmppAdapterDeps {
   /** Wave 1: profiles held in memory, by provider id (D-2: no table yet). */

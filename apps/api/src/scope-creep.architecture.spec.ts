@@ -167,6 +167,9 @@ const CATEGORIES: Category[] = [
         'schedule_delivery_time',
       ],
       'apps/api/src/provider-adapters/smpp/submit-plan.ts': ['scheduleDeliveryTime'],
+      // R-2/R-8 (CTO authorisation 03-Dec-2026): the SMPP deployment plane reads the existing
+      // DISPATCH_WORKER_ENABLED flag to start sessions only where dispatch runs; no worker.
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts': ['workerEnabled'],
       'apps/api/src/campaigns/campaigns.controller.ts': [
         'Schedule',
         'ScheduleCampaignDto',
@@ -1250,6 +1253,9 @@ const CATEGORIES: Category[] = [
         'onDeliverSm',
         'parseSmppDeliveryReceipt',
       ],
+      // R-3(b) (03-Dec-2026): the informational receipt's `delivered` count, logged as test
+      // evidence only; it never reaches the delivery writer (D-6).
+      'apps/api/src/provider-adapters/smpp/smpp-runtime.ts': ['delivered'],
       'apps/api/src/provider-adapters/smpp/smpp-transport.ts': [
         'SmppInboundDeliverSm',
         'deliver_sm',
@@ -2175,6 +2181,9 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       'organizations',
       'platform-support',
       'provider-adapters',
+      // R-2 (CTO authorisation 03-Dec-2026): the SMPP adapter's deployment plane (runtime
+      // document and credential source, by token); no worker, route or gateway.
+      'provider-runtime',
       'providers',
       'rbac',
       'redis',
@@ -2190,8 +2199,10 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
     ]);
   });
 
-  it('the only provider adapter is the simulator, and the adapter module holds nothing else', () => {
-    expect([...PROVIDER_ADAPTER_KEYS]).toEqual(['simulator']);
+  it('the provider adapters are the simulator and the generic SMPP adapter, and the adapter module holds nothing else', () => {
+    // R-2 (CTO authorisation 03-Dec-2026): the vendor-neutral SMPP adapter is registered, off by
+    // default and refused in production. No named-vendor adapter key exists.
+    expect([...PROVIDER_ADAPTER_KEYS]).toEqual(['simulator', 'smpp']);
     const adapterFiles = readdirSync(join(ROOT, 'apps/api/src/provider-adapters'))
       .filter((n) => n.endsWith('.ts') && !n.endsWith('.spec.ts'))
       .sort();

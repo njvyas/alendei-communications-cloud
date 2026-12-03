@@ -31,6 +31,23 @@ import {
 import { ProviderAdapterUnsupportedOperation, SimulatorAdapter } from './simulator.adapter';
 import { ProviderAdapterVariantRefused, ProviderSubmissionExecutor } from './submission-executor';
 import type { SubmissionTimer } from './submission-timer';
+import { SmppAdapter } from './smpp/smpp.adapter';
+import { DISABLED_SMPP_RUNTIME } from './smpp/smpp-runtime';
+
+/**
+ * R-2 (03-Dec-2026): the SMPP adapter as a disabled deployment builds it (no profiles, a
+ * credential source that never resolves), so a test registry matches PROVIDER_ADAPTER_KEYS.
+ */
+const disabledSmppAdapter = () =>
+  new SmppAdapter({
+    providers: DISABLED_SMPP_RUNTIME.providers,
+    bindSecrets: DISABLED_SMPP_RUNTIME.bindSecrets,
+    receiptKeys: () => Promise.reject(new Error('no receipt keys in this test')),
+  });
+const withDisabledSmpp = (adapters: readonly GuardedProviderAdapter[]): GuardedProviderAdapter[] =>
+  adapters.some((a) => a.adapterKey === 'smpp')
+    ? [...adapters]
+    : [...adapters, disabledSmppAdapter()];
 
 /**
  * A virtual clock: `sleep` registers a wake-up, `advance` moves time and wakes
@@ -187,7 +204,8 @@ function rig(
   const executor = new ProviderSubmissionExecutor(
     timer,
     ledger,
-    options.adapters ?? [new SimulatorAdapter(timer)],
+    // R-2: the registry must match PROVIDER_ADAPTER_KEYS; SMPP is present and disabled.
+    withDisabledSmpp(options.adapters ?? [new SimulatorAdapter(timer)]),
   );
   const admit = (overrides: Partial<AdmissionGrant> = {}) =>
     issuer.issue({
@@ -656,17 +674,38 @@ describe('ProviderSubmissionExecutor — normalization', () => {
   });
 });
 
+// R-2 (03-Dec-2026): the registered SMPP adapter, as a disabled deployment builds it.
+describe('the generic SMPP adapter, registered and disabled (R-2)', () => {
+  it('a submission admitted for smpp with no profile is refused locally (CONFIGURATION_ERROR); nothing is sent', async () => {
+    const { result } = await run(undefined, PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS, {
+      adapterKey: 'smpp',
+    });
+    expect(result).toMatchObject({
+      outcome: 'rejected',
+      failure: { category: 'CONFIGURATION_ERROR', origin: 'local' },
+    });
+  });
+
+  it('a simulator behaviour for smpp is still refused (the executor variant rule is unchanged)', async () => {
+    const timer = new VirtualTimer();
+    const { executor, admit } = rig(timer);
+    await expect(
+      executor.execute(admit({ adapterKey: 'smpp' }), submission(), 'SUCCESS'),
+    ).rejects.toBeInstanceOf(ProviderAdapterVariantRefused);
+  });
+});
+
 describe('ProviderAdapterRegistry', () => {
   const simulator = () => new SimulatorAdapter(new VirtualTimer());
 
   it('resolves simulator, and only the keys published in PROVIDER_ADAPTER_KEYS', () => {
-    const registry = new ProviderAdapterRegistry([simulator()]);
+    const registry = new ProviderAdapterRegistry([simulator(), disabledSmppAdapter()]);
     expect(registry.resolve('simulator')).toBeInstanceOf(SimulatorAdapter);
     expect([...registry.keys()]).toEqual([...PROVIDER_ADAPTER_KEYS]);
   });
 
   it('an unknown key fails closed — including case and whitespace variants', () => {
-    const registry = new ProviderAdapterRegistry([simulator()]);
+    const registry = new ProviderAdapterRegistry([simulator(), disabledSmppAdapter()]);
     for (const key of [
       'acme_sms',
       'Simulator',
@@ -688,8 +727,12 @@ describe('ProviderAdapterRegistry', () => {
 
   it('the registered set must equal the published keys, in both directions', () => {
     expect(() => new ProviderAdapterRegistry([])).toThrow('do not match PROVIDER_ADAPTER_KEYS');
+    // R-2: a registry without the (disabled) SMPP adapter is refused too.
+    expect(() => new ProviderAdapterRegistry([simulator()])).toThrow(
+      'do not match PROVIDER_ADAPTER_KEYS',
+    );
     const extra = new FakeAdapter({ adapterKey: 'acme_sms' });
-    expect(() => new ProviderAdapterRegistry([simulator(), extra])).toThrow(
+    expect(() => new ProviderAdapterRegistry([simulator(), disabledSmppAdapter(), extra])).toThrow(
       'do not match PROVIDER_ADAPTER_KEYS',
     );
   });
@@ -749,7 +792,9 @@ describe('ProviderAdapterRegistry', () => {
       }
     }
     expect(() => new ProviderAdapterRegistry([new Shadowing(true)])).toThrow('it overrides send()');
-    expect(() => new ProviderAdapterRegistry([new Shadowing(false)])).not.toThrow();
+    expect(
+      () => new ProviderAdapterRegistry([new Shadowing(false), disabledSmppAdapter()]),
+    ).not.toThrow();
   });
 
   it('an adapter that is not frozen is refused', () => {

@@ -18,6 +18,23 @@ import {
 import { SimulatorAdapter } from './simulator.adapter';
 import { ProviderSubmissionExecutor } from './submission-executor';
 import type { SubmissionTimer } from './submission-timer';
+import { SmppAdapter } from './smpp/smpp.adapter';
+import { DISABLED_SMPP_RUNTIME } from './smpp/smpp-runtime';
+
+/**
+ * R-2 (03-Dec-2026): the SMPP adapter as a disabled deployment builds it (no profiles, a
+ * credential source that never resolves), so a test registry matches PROVIDER_ADAPTER_KEYS.
+ */
+const disabledSmppAdapter = (): SmppAdapter =>
+  new SmppAdapter({
+    providers: DISABLED_SMPP_RUNTIME.providers,
+    bindSecrets: DISABLED_SMPP_RUNTIME.bindSecrets,
+    receiptKeys: () => Promise.reject(new Error('no receipt keys in this test')),
+  });
+const withDisabledSmpp = (adapters: readonly GuardedProviderAdapter[]): GuardedProviderAdapter[] =>
+  adapters.some((a) => a.adapterKey === 'smpp')
+    ? [...adapters]
+    : [...adapters, disabledSmppAdapter()];
 
 /**
  * ADR-015 R-13 — the admission ledger, the permit an adapter consumes and the
@@ -141,11 +158,12 @@ describe('the ledger: one issuer, one redeemer (ADR-015 R-13)', () => {
   it('a second claimRedeemer() on a ledger throws — a second executor on the same ledger fails at construction', () => {
     const timer = new FixedTimer();
     const l = new CircuitAdmissions(timer);
-    new ProviderSubmissionExecutor(timer, l, [new SimulatorAdapter(timer)]);
+    new ProviderSubmissionExecutor(timer, l, withDisabledSmpp([new SimulatorAdapter(timer)]));
     expect(() => l.claimRedeemer()).toThrow('the redeemer is already claimed');
-    expect(() => new ProviderSubmissionExecutor(timer, l, [new SimulatorAdapter(timer)])).toThrow(
-      'the redeemer is already claimed',
-    );
+    expect(
+      () =>
+        new ProviderSubmissionExecutor(timer, l, withDisabledSmpp([new SimulatorAdapter(timer)])),
+    ).toThrow('the redeemer is already claimed');
   });
 
   it('ProviderStateStore claims the issuer when it is built, so nothing else can issue — nor a second store', () => {

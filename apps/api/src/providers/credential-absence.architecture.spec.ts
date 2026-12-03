@@ -73,6 +73,9 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       // key-encryption key (deployment plane); it reads the credential from stdin, never stores it.
       'apps/api/src/cli/provider-credential-seal.ts',
       'apps/api/src/common/http/http.module.ts', // the cursor-signing key
+      // R-2 (CTO authorisation 03-Dec-2026): the SMPP deployment plane builds the provider
+      // credential cache (sealed envelopes, R-1) and hands provider code only a token.
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts',
       // Phase 5.0 PR-C: the ingress-key pepper (OD-6) and the simulator's NON-PRODUCTION
       // receipt-signing key (spec §E.4) — deployment plane, not provider credentials.
       'apps/api/src/webhooks/webhook-key-material.module.ts',
@@ -126,7 +129,8 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       // Provider code does not import the secrets module: the cache is injected.
       'apps/api/src/provider-adapters/smpp/profile.ts: SMPP_CREDENTIAL_REFERENCE',
       'apps/api/src/provider-adapters/smpp/session.ts: SmppBindSecret',
-      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecretSource',
+      // R-2: the source interface moved, unchanged, out of the adapter into its config types.
+      'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecretSource',
       'packages/db/src/cli/role-reconcile.ts: RoleCredential', // database role passwords (deployment plane)
     ]);
   });
@@ -181,12 +185,19 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
         'apps/api/src/provider-adapters/smpp/session.ts: password',
         'apps/api/src/provider-adapters/smpp/session.ts: secret',
         'apps/api/src/provider-adapters/smpp/smpp-transport.ts: password',
-        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecret',
         'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecretSource',
         'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: bindSecrets',
         'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credential',
         'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credentialRef',
         'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: invalidateCredential',
+        // R-2 (CTO authorisation 03-Dec-2026): registration. The module passes the injected
+        // credential source (a token from the deployment plane) to the adapter; the config types
+        // and runtime token name that source. Provider code still holds no SecretsPort and no value.
+        'apps/api/src/provider-adapters/provider-adapters.module.ts: bindSecrets',
+        'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecret',
+        'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp-runtime.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp-runtime.ts: bindSecrets',
       ].sort(),
     );
   });
@@ -208,6 +219,11 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
         'apps/api/src/secrets/provider-credential-seal.ts',
         // R-1: the operator's sealing command (stdin in, envelope out; nothing stored).
         'apps/api/src/cli/provider-credential-seal.ts',
+        // R-1/R-2: the key-encryption key REFERENCE setting (PROVIDER_CREDENTIAL_KEK_REF) and the
+        // deployment plane that builds the credential cache. References only; no table or value.
+        'apps/api/src/config/app-config.service.ts',
+        'apps/api/src/config/env.schema.ts',
+        'apps/api/src/provider-runtime/smpp-runtime.module.ts',
       ].sort(),
     );
     const dir = join(ROOT, 'packages/db/migrations');
