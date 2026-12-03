@@ -45,12 +45,15 @@ export type ProviderHealthState = (typeof PROVIDER_HEALTH_STATES)[number];
 export const PROVIDER_CIRCUIT_STATES = ['closed', 'open', 'half_open'] as const;
 export type ProviderCircuitState = (typeof PROVIDER_CIRCUIT_STATES)[number];
 
+/** The simulator's adapter key: the only adapter that takes a simulator behaviour variant. */
+export const SIMULATOR_ADAPTER_KEY = 'simulator' as const;
+
 /**
  * The adapter implementations a provider may bind to (ADR-013 F-9). Phase 2
  * registers exactly one; the adapter itself is built in 2.2. A key outside
  * this list is refused, and nothing branches on vendor names.
  */
-export const PROVIDER_ADAPTER_KEYS = ['simulator'] as const;
+export const PROVIDER_ADAPTER_KEYS = [SIMULATOR_ADAPTER_KEY] as const;
 export type ProviderAdapterKey = (typeof PROVIDER_ADAPTER_KEYS)[number];
 
 /**

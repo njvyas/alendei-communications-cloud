@@ -4,6 +4,7 @@ import {
   DELIVERY_RECEIPTS_CAPABILITY,
   ERROR_CODES,
   RCS_MESSAGE_TYPES_CAPABILITY,
+  SIMULATOR_ADAPTER_KEY,
   SMS_CONSTRAINTS,
   declaredDeliveryReceipts,
   rcsProviderSupports,
@@ -804,17 +805,23 @@ export class DispatcherService {
         }
       }
 
-      // Read simulator_behavior capability from PostgreSQL (ADR-014 §10, D19)
-      let simulatorBehavior: SimulatorBehavior = 'SUCCESS';
-      const capResult = await client.query<{ value: unknown }>(
-        `SELECT value FROM provider_capabilities WHERE provider_id = $1 AND capability_key = 'simulator_behavior'`,
-        [selectedProviderId],
-      );
-      const capRows = capResult.rows;
-      if (capRows[0]?.value) {
-        const rawVal = capRows[0].value;
-        const valStr = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal);
-        simulatorBehavior = valStr.replace(/^"|"$/g, '') as SimulatorBehavior;
+      // Read simulator_behavior capability from PostgreSQL (ADR-014 §10, D19) — for the
+      // simulator only. A simulator behaviour is a simulator-only variant: the executor
+      // refuses it for any other adapter (ProviderAdapterVariantRefused), so a real
+      // adapter is executed with none (R-7, 03-Dec-2026).
+      let simulatorBehavior: SimulatorBehavior | undefined;
+      if (admission.admission.adapterKey === SIMULATOR_ADAPTER_KEY) {
+        simulatorBehavior = 'SUCCESS';
+        const capResult = await client.query<{ value: unknown }>(
+          `SELECT value FROM provider_capabilities WHERE provider_id = $1 AND capability_key = 'simulator_behavior'`,
+          [selectedProviderId],
+        );
+        const capRows = capResult.rows;
+        if (capRows[0]?.value) {
+          const rawVal = capRows[0].value;
+          const valStr = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal);
+          simulatorBehavior = valStr.replace(/^"|"$/g, '') as SimulatorBehavior;
+        }
       }
 
       await client.query('COMMIT');
