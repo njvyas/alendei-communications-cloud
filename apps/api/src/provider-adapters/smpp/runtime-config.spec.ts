@@ -65,6 +65,16 @@ describe('parseSmppRuntimeConfig (R-2)', () => {
     ['an unknown profile key', doc({}, { smpp: profile({ password: 'pw-sentinel' }) })],
     ['a provider id that is not a UUID', doc({}, { providerId: 'acme' })],
     ['an invalid profile value', doc({}, { smpp: profile({ port: 0 }) })],
+    // Review R8-F2: a response timeout below the 1,000 ms profile minimum (and so below
+    // SMPP_MIN_SUBMIT_RESPONSE_MS) cannot reach the adapter through the runtime document.
+    [
+      'a response timeout below the minimum',
+      doc({}, { smpp: profile({ responseTimeoutMs: 499 }) }),
+    ],
+    [
+      'a quoted fragment inside an unknown key',
+      doc({}, { smpp: profile({ [`a'${SENTINEL.systemId}'b'c`]: 1 }) }),
+    ],
     // Review R2-F2: the sentinels themselves in invalid positions.
     ['an invalid host', doc({}, { smpp: profile({ host: `${SENTINEL.host}/path?q=1` }) })],
     [

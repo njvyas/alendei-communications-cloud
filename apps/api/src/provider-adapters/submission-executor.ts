@@ -98,12 +98,22 @@ export class ProviderSubmissionExecutor {
     // Configured entries must be full E.164 with `+` (review R9-F4): a national number
     // without its country code is never taken as permitted. The configuration schema already
     // refuses one at start-up; this is the executor's own check.
-    this.#permittedRealRecipients = new Set(
-      (options.permittedRealRecipients ?? [])
-        .filter((entry) => typeof entry === 'string' && entry.trim().startsWith('+'))
-        .map(recipientDigits)
-        .filter((d) => d !== null),
-    );
+    const permitted = options.permittedRealRecipients ?? [];
+    if (
+      permitted.length > MAX_PERMITTED_REAL_RECIPIENTS ||
+      permitted.some(
+        (entry) =>
+          typeof entry !== 'string' ||
+          !entry.trim().startsWith('+') ||
+          recipientDigits(entry) === null,
+      )
+    ) {
+      // Fixed message: never a number (review R9-F4; the schema refuses these at start-up too).
+      throw new RangeError(
+        `permittedRealRecipients must be at most ${MAX_PERMITTED_REAL_RECIPIENTS} E.164 numbers with +`,
+      );
+    }
+    this.#permittedRealRecipients = new Set(permitted.map((e) => recipientDigits(e)!));
   }
 
   /** The registered adapter keys (for the `422` an unregistered key is answered with). */
@@ -342,6 +352,9 @@ export class ProviderSubmissionExecutor {
 }
 
 /** The digits of an E.164 number (`+` optional), or null when it is not one. */
+/** The most real-provider recipients one deployment may permit (`REAL_PROVIDER_PERMITTED_RECIPIENTS`). */
+export const MAX_PERMITTED_REAL_RECIPIENTS = 10;
+
 function recipientDigits(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const match = /^\+?([1-9][0-9]{5,14})$/.exec(value.trim());

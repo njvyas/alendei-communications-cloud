@@ -37,9 +37,12 @@ function unknownKeys(value: Record<string, unknown>, allowed: readonly string[])
   return Object.keys(value).filter((k) => !allowed.includes(k));
 }
 
-/** Replaces every single-quoted segment of a validator message with `'(withheld)'`. */
+/**
+ * Withholds everything from a validator message's first single quote to its last (review
+ * R2-NEW-1: greedy, so an embedded quote cannot leave part of a key or value behind).
+ */
 function withholdQuoted(message: string): string {
-  return message.replace(/'[^']*'/g, "'(withheld)'");
+  return message.replace(/'[\s\S]*'/, "'(withheld)'");
 }
 
 /** Parses and validates the document text. */

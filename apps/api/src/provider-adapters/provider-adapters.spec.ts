@@ -736,8 +736,6 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
     ['not on the list', [PERMITTED], '+919000000002'],
     ['with no list at all (fail closed)', [], PERMITTED],
     ['not an E.164 number', [PERMITTED], 'simulator:test-recipient'],
-    // Review R9-F4: a configured entry without `+` is never taken as permitted.
-    ['permitted only by an entry without +', [PERMITTED.slice(1)], PERMITTED],
   ])(
     'a recipient %s is refused INVALID_RECIPIENT (local); the adapter is never called',
     async (_n, permitted, recipient) => {
@@ -764,6 +762,24 @@ describe('R-9: a real provider sends only to a permitted recipient', () => {
       );
       expect(settled.result).toMatchObject({ outcome: 'accepted', providerMessageId: 'pm-1' });
       expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('refuses a malformed or over-long permitted list at construction, without quoting a number (review R9-F4)', () => {
+    for (const permitted of [
+      [PERMITTED.slice(1)],
+      ['+91-900-000'],
+      ['simulator:test-recipient'],
+      Array.from({ length: 11 }, (_, i) => `+9190000000${String(i).padStart(2, '0')}`),
+    ]) {
+      let thrown: unknown;
+      try {
+        realRig(permitted);
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBeInstanceOf(RangeError);
+      expect((thrown as Error).message).not.toMatch(/9000/);
     }
   });
 

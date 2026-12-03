@@ -1,3 +1,4 @@
+import { SMPP_PROFILE_LIMITS } from './profile';
 import type { SmppProfile } from './profile';
 import { SMPP_MIN_SUBMIT_RESPONSE_MS, SmppSession, type SmppSessionEvent } from './session';
 import type {
@@ -205,6 +206,12 @@ describe('SmppSession (scripted connector)', () => {
     expect(budgets).toHaveLength(1);
     expect(budgets[0]!).toBeGreaterThanOrEqual(SMPP_MIN_SUBMIT_RESPONSE_MS);
     await session.close();
+  });
+
+  it('every valid profile response timeout is at least SMPP_MIN_SUBMIT_RESPONSE_MS (review R8-F2 invariant)', () => {
+    expect(SMPP_PROFILE_LIMITS.responseTimeoutMs[0]).toBeGreaterThanOrEqual(
+      SMPP_MIN_SUBMIT_RESPONSE_MS,
+    );
   });
 
   it('a non-finite deadline fails closed: not_sent, nothing written (R8-F1)', async () => {

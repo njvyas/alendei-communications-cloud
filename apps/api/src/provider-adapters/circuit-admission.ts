@@ -1,5 +1,7 @@
 import {
+  PROVIDER_FAILURE_CATEGORIES,
   PROVIDER_SUBMISSION_DEFAULTS,
+  RETRYABLE_FAILURE_CATEGORIES,
   type ChannelCode,
   type ProviderAdapter,
   type ProviderAdapterCapabilities,
@@ -385,12 +387,20 @@ export class CircuitAdmissions {
     if (result?.outcome !== 'rejected' || result.failure?.origin !== 'local') {
       throw new CircuitAdmissionRequired('a refusal must be a local rejection');
     }
-    // Review R9-F3: the refusal answers this admission's own submission.
+    // Review R9-F3: the refusal answers this admission's own submission, with a contract
+    // category whose retryability is the platform's, not the caller's.
     if (
       result.submissionId !== record.submissionId ||
       result.correlationId !== record.correlationId
     ) {
       throw new CircuitAdmissionRequired('a refusal must answer the redeemed submission');
+    }
+    const { category, retryable } = result.failure;
+    if (
+      !PROVIDER_FAILURE_CATEGORIES.includes(category) ||
+      retryable !== RETRYABLE_FAILURE_CATEGORIES.includes(category)
+    ) {
+      throw new CircuitAdmissionRequired('a refusal must carry a contract failure category');
     }
     record.result = deepFrozenCopy(result);
     record.state = 'settled';

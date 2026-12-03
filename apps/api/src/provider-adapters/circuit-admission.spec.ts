@@ -459,6 +459,30 @@ describe('refusing: a local rejection settles an admission no adapter was author
     expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
   });
 
+  it('cannot settle with a category outside the contract or a caller-chosen retryability (review R9-F3)', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const base = refusal();
+    if (base.outcome !== 'rejected') throw new Error('fixture');
+    for (const failure of [
+      { ...base.failure, category: 'MADE_UP' },
+      { ...base.failure, retryable: true },
+    ]) {
+      expect(() =>
+        l.redeemer.refuse(redemption, { ...base, failure } as ProviderSubmissionResult),
+      ).toThrow('a refusal must carry a contract failure category');
+    }
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
+  it('a submission timeout that is not a finite positive number is refused when the ledger is built, so no adapter ever receives one (R8-F1/R8-F4)', () => {
+    for (const submissionTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+      expect(() => new CircuitAdmissions(new FixedTimer(), { submissionTimeoutMs })).toThrow(
+        'CircuitAdmissions: invalid submission timeout',
+      );
+    }
+  });
+
   it("another ledger's redemption is refused", () => {
     const one = ledger();
     const two = ledger();
