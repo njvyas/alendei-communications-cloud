@@ -229,7 +229,7 @@ async function harness(): Promise<Harness> {
     const permit = redeemer.authorize(redeemer.redeem(admission, submission), adapter);
     // R-8: a submission never starts a session; in production `warmAll` does at start-up.
     // The harness starts the provider's session here, as warming would have.
-    adapter.session(providerId);
+    adapter.warm(providerId);
     const result = await adapter.send(context, submission, {
       timeoutMs: options.timeoutMs ?? 2_000,
       permit,
@@ -239,8 +239,8 @@ async function harness(): Promise<Harness> {
   };
 
   const bound = async (providerId = PROVIDER) => {
-    const session = adapter.session(providerId)!;
-    await until(() => session.state === 'bound', 5_000, 'bound');
+    adapter.warm(providerId); // as start-up warming would (R-8)
+    await until(() => adapter.sessionState(providerId) === 'bound', 5_000, 'bound');
   };
 
   return {
@@ -301,7 +301,7 @@ async function diagnosed(name: string, h: Harness, scenario: () => Promise<void>
             responseTimeoutMs: DEMO_RESPONSE_TIMEOUT_MS,
             error: String((error as Error).message).slice(0, 2_000),
             connections: h.fake.connections,
-            sessionState: h.adapter.session(PROVIDER)?.state,
+            sessionState: h.adapter.sessionState(PROVIDER),
             events,
           },
           null,
@@ -348,7 +348,7 @@ describe('AM-1: generic SMPP engine against the in-repository fake SMSC', () => 
     ]);
     expect(h.secretResolutions).toEqual([BIND_REF]);
     await until(() => h.fake.enquireLinks.length >= 2, 3_000, 'enquire_link');
-    expect(h.adapter.session(PROVIDER)!.state).toBe('bound');
+    expect(h.adapter.sessionState(PROVIDER)).toBe('bound');
     await expect(
       h.adapter.healthCheck({
         providerId: PROVIDER,
@@ -711,7 +711,7 @@ describe('AM-1: bind credential handling', () => {
       receiptKeys: async () => [],
       log: (e) => logs.push(e),
     });
-    adapter.session(PROVIDER);
+    adapter.warm(PROVIDER);
     try {
       await until(() => logs.some((e) => e.event === 'bind_secret_unusable'), 3_000, 'refusal');
       expect(fake.binds).toEqual([]);
@@ -735,7 +735,7 @@ describe('AM-1: bind credential handling', () => {
       receiptKeys: async () => [],
       log: (e) => logs.push(e),
     });
-    adapter.session(PROVIDER);
+    adapter.warm(PROVIDER);
     try {
       await until(() => logs.some((e) => e.event === 'bind_secret_unavailable'), 3_000, 'refusal');
       expect(logs.find((e) => e.event === 'bind_secret_unavailable')).toEqual({
@@ -761,29 +761,32 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
   };
   const DLT_R8 = DLT;
 
-  async function setup() {
+  async function setup(
+    ledgerOptions: { submissionTimeoutMs?: number } = {},
+    profileOverrides: { responseTimeoutMs?: number } = {},
+  ) {
     const bindSecret = randomBytes(4).toString('hex');
     const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
     const secrets: SecretsPort = { backend: 'env', resolve: sealedResolve(BIND_REF, bindSecret) };
     const adapter = new SmppAdapter({
       providers: new Map([
-        [PROVIDER, { smpp: smppProfile(fake.port) }],
+        [PROVIDER, { smpp: { ...smppProfile(fake.port), ...profileOverrides } }],
         [PROVIDER_SAR, { smpp: smppProfile(fake.port, { concatenation: 'sar' }) }],
       ]),
       bindSecrets: credentialCache(secrets),
       receiptKeys: async () => [],
     });
-    const ledger = new CircuitAdmissions(new RealSubmissionTimer());
+    const ledger = new CircuitAdmissions(new RealSubmissionTimer(), ledgerOptions);
     const issuer = ledger.claimIssuer();
     const redeemer = ledger.claimRedeemer();
-    const send = (timeoutMs: number) => {
+    const send = (timeoutMs: number, text = 'R8') => {
       const submission: ProviderSubmission = {
         submissionId: '01900000-0000-7000-8000-0000000000b8',
         correlationId: 'r8',
         channel: 'sms',
         recipient: RECIPIENT,
-        content: { text: 'R8' },
-        sms: { dlt: DLT_R8, encoding: 'GSM-7', segments: 1 },
+        content: { text },
+        sms: { dlt: DLT_R8, encoding: 'GSM-7', segments: calculateSmsSegments(text).segmentCount },
       };
       const admission = issuer.issue({
         providerId: PROVIDER,
@@ -821,16 +824,16 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
     const { fake, adapter, send } = await setup();
     try {
       expect(adapter.warmAll()).toBe(2);
-      await until(() => adapter.session(PROVIDER)!.state === 'bound', 5_000, 'bound');
-      await until(() => adapter.session(PROVIDER_SAR)!.state === 'bound', 5_000, 'bound');
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+      await until(() => adapter.sessionState(PROVIDER_SAR) === 'bound', 5_000, 'bound');
       expect(fake.connections).toBe(2);
       expect(adapter.warmAll()).toBe(2); // idempotent: no new connection
       expect(fake.connections).toBe(2);
       accepted(await send(2_000));
       await adapter.closeAll();
-      expect(adapter.session(PROVIDER)!.state).toBe('closed');
+      expect(adapter.sessionState(PROVIDER)).toBe('closed');
       adapter.warmAll();
-      expect(adapter.session(PROVIDER)!.state).toBe('closed');
+      expect(adapter.sessionState(PROVIDER)).toBe('closed');
       const r = rejected(await send(2_000));
       expect(r.failure.message).toBe('SMPP submission not sent (closed)');
       expect(fake.connections).toBe(2);
@@ -854,6 +857,64 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
       expect(r.latencyMs).toBeGreaterThanOrEqual(writeBy - 20);
       expect(r.latencyMs).toBeLessThan(timeoutMs - SMPP_EXECUTOR_MARGIN_MS);
       expect(fake.submits).toHaveLength(0);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('closeAll before warmAll: nothing is ever started, and warm refuses (R8-F3)', async () => {
+    const { fake, adapter } = await setup();
+    try {
+      await adapter.closeAll();
+      expect(adapter.warmAll()).toBe(0);
+      expect(adapter.warm(PROVIDER)).toBe(false);
+      expect(adapter.sessionState(PROVIDER)).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fake.connections).toBe(0);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  it('a bound session refuses a too-short admission timeout locally, before any write (R8-F1)', async () => {
+    const short = SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS;
+    const { fake, adapter, send } = await setup({ submissionTimeoutMs: short });
+    try {
+      adapter.warm(PROVIDER);
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+      const r = rejected(await send(short));
+      expect(r.failure).toMatchObject({
+        category: 'CONFIGURATION_ERROR',
+        origin: 'local',
+        message: 'The submission timeout is too short for SMPP submission',
+      });
+      expect(fake.submits).toHaveLength(0);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('a multipart message whose first response arrives after the write cutoff is partly sent: outcome unknown, the rest never written (R8-F4)', async () => {
+    // Admission timeout 1,500 ms: deadline 1,250 ms, write cutoff 750 ms. The first part is
+    // answered at 850 ms (inside the 1,000 ms response timeout), after the cutoff.
+    const timeoutMs = 1_500;
+    const { fake, adapter, send } = await setup(
+      { submissionTimeoutMs: timeoutMs },
+      { responseTimeoutMs: 1_000 },
+    );
+    try {
+      adapter.warm(PROVIDER);
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+      fake.script({ kind: 'accept_after', ms: 850 });
+      const r = rejected(await send(timeoutMs, 'd'.repeat(200)));
+      expect(r.failure).toMatchObject({
+        category: 'UNKNOWN',
+        message: 'SMPP multipart submission partly sent',
+      });
+      expect(fake.submits).toHaveLength(1); // the second part was never written
+      expect(r.latencyMs).toBeLessThan(timeoutMs - SMPP_EXECUTOR_MARGIN_MS);
     } finally {
       await adapter.closeAll();
       await fake.stop();

@@ -207,6 +207,20 @@ describe('SmppSession (scripted connector)', () => {
     await session.close();
   });
 
+  it('a non-finite deadline fails closed: not_sent, nothing written (R8-F1)', async () => {
+    const { session, connections } = setup();
+    session.start();
+    await tick(20);
+    for (const deadline of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(await session.submit(PART, deadline)).toEqual({
+        kind: 'not_sent',
+        reason: 'deadline',
+      });
+    }
+    expect(connections[0]!.submits).toHaveLength(0);
+    await session.close();
+  });
+
   it('wraps concatenation references at 256 (udh) and 65536 (sar)', () => {
     const udh = setup({ concatenation: 'udh' }).session;
     const refs = Array.from({ length: 258 }, () => udh.nextReference());

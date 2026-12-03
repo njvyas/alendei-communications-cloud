@@ -19,6 +19,8 @@ import * as smpp from '@semyonf/smpp';
 export type FakeSubmitBehaviour =
   | { readonly kind: 'accept' }
   | { readonly kind: 'accept_without_id' }
+  /** Accepts, but only after `ms` (R-8 review: a response that arrives after the write cutoff). */
+  | { readonly kind: 'accept_after'; readonly ms: number }
   | { readonly kind: 'status'; readonly status: number }
   | { readonly kind: 'silent' }
   | { readonly kind: 'drop' };
@@ -228,7 +230,10 @@ export class FakeSmsc {
       if (m && Buffer.isBuffer(value)) vendorTlvs.set(Number.parseInt(m[1]!, 16), value);
     }
     const payload = pdu.message_payload;
-    const messageId = behaviour.kind === 'accept' ? (this.#nextId++).toString(16) : null;
+    const messageId =
+      behaviour.kind === 'accept' || behaviour.kind === 'accept_after'
+        ? (this.#nextId++).toString(16)
+        : null;
     this.submits.push({
       sequence: Number(pdu.sequence_number),
       sourceAddr: String(pdu.source_addr),
@@ -255,6 +260,9 @@ export class FakeSmsc {
     switch (behaviour.kind) {
       case 'accept':
         session.send(raw.response({ message_id: messageId }));
+        return;
+      case 'accept_after':
+        setTimeout(() => session.send(raw.response({ message_id: messageId })), behaviour.ms);
         return;
       case 'accept_without_id':
         session.send(raw.response({ message_id: '' }));

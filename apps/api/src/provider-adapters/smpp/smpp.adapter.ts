@@ -76,6 +76,7 @@ import {
   SmppSession,
   type SmppSessionClock,
   type SmppSessionEvent,
+  type SmppSessionState,
 } from './session';
 import { registerSmppVendorTlvs, type SmppConnector } from './smpp-transport';
 import { smppCommandStatusFailure } from './status-map';
@@ -150,6 +151,8 @@ export class SmppAdapter extends GuardedProviderAdapter {
   readonly #providers: ReadonlyMap<string, SmppProviderConfig>;
   readonly #sessions = new Map<string, SmppSession>();
   readonly #clock: SmppSessionClock;
+  /** Set by `closeAll`: no session is started afterwards (R-8 review R8-F3). */
+  #closed = false;
 
   /**
    * Registers every profile's vendor TLV tags in the library's process-wide table at
@@ -183,19 +186,30 @@ export class SmppAdapter extends GuardedProviderAdapter {
 
   /**
    * Starts every configured provider's session (R-8: start-up warming, by the lifecycle owner
-   * only). A session is started once: a closed one is not restarted. Returns how many sessions
-   * exist afterwards.
+   * only). A session is started once: a closed one is not restarted, and nothing starts after
+   * `closeAll`. Returns how many sessions exist afterwards.
    */
   warmAll(): number {
-    for (const providerId of this.#providers.keys()) this.session(providerId);
+    for (const providerId of this.#providers.keys()) this.#start(providerId);
     return this.#sessions.size;
   }
 
   /**
-   * Starts (or keeps) the provider's session. Called by `warmAll` (and the demonstration);
-   * never by `submit`, which uses only a session that already exists (R-8).
+   * Starts one configured provider's session (the lifecycle owner and the fake-SMSC tests).
+   * Never called by `submit`, which uses only a session that already exists (R-8). Returns
+   * false for an unconfigured provider or after `closeAll`.
    */
-  session(providerId: string): SmppSession | null {
+  warm(providerId: string): boolean {
+    return this.#start(providerId) !== null;
+  }
+
+  /** The provider's session state, or null when none exists. Read-only: no session is exposed. */
+  sessionState(providerId: string): SmppSessionState | null {
+    return this.#sessions.get(providerId)?.state ?? null;
+  }
+
+  #start(providerId: string): SmppSession | null {
+    if (this.#closed) return null;
     const existing = this.#sessions.get(providerId);
     if (existing) return existing;
     const config = this.#providers.get(providerId);
@@ -217,8 +231,9 @@ export class SmppAdapter extends GuardedProviderAdapter {
     return session;
   }
 
-  /** Unbinds every session (shutdown). */
+  /** Unbinds every session (shutdown); no session is started afterwards. */
   async closeAll(): Promise<void> {
+    this.#closed = true;
     await Promise.all([...this.#sessions.values()].map((s) => s.close()));
   }
 
@@ -239,6 +254,16 @@ export class SmppAdapter extends GuardedProviderAdapter {
       latencyMs: elapsed(),
     });
 
+    // R-8 review (R8-F1, R2-F4): a per-call timeout that cannot hold the margin and one part's
+    // minimum response time (or is not a finite number) is refused before anything is written.
+    if (
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS
+    ) {
+      return reject(
+        local('CONFIGURATION_ERROR', 'The submission timeout is too short for SMPP submission'),
+      );
+    }
     if (context.channel !== 'sms') {
       return reject(local('CONFIGURATION_ERROR', 'The SMPP adapter serves the sms channel only'));
     }

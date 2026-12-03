@@ -217,7 +217,8 @@ export class SmppSession {
       if (signal?.aborted) return { kind: 'not_sent', reason: 'aborted' };
       const now = clock.now();
       const writeBy = deadline - SMPP_MIN_SUBMIT_RESPONSE_MS;
-      if (now >= writeBy) {
+      // A non-finite deadline fails closed (R8-F1): NaN would otherwise never compare as late.
+      if (!Number.isFinite(writeBy) || now >= writeBy) {
         return { kind: 'not_sent', reason: this.#state === 'bound' ? 'deadline' : 'not_bound' };
       }
       this.#refill(now);
