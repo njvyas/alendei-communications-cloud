@@ -240,6 +240,12 @@ export interface AdmissionRedeemer {
   redeem(admission: unknown, submission: ProviderSubmission): Redemption;
   authorize(redemption: Redemption, target: GuardedProviderAdapter): SubmissionPermit;
   settle(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission;
+  /**
+   * R-9 (03-Dec-2026): settles a redeemed admission that the executor refused BEFORE any
+   * adapter was authorised or called — a local rejection, recorded like any result. Refused
+   * once a permit exists, and for anything but a local rejection.
+   */
+  refuse(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission;
 }
 
 /**
@@ -297,6 +303,8 @@ export class CircuitAdmissions {
         this.#authorize(redemption, target),
       settle: (redemption: Redemption, result: ProviderSubmissionResult) =>
         this.#settle(redemption, result),
+      refuse: (redemption: Redemption, result: ProviderSubmissionResult) =>
+        this.#refuse(redemption, result),
     });
   }
 
@@ -361,6 +369,21 @@ export class CircuitAdmissions {
     const record = this.#own(redemptionRecord(redemption));
     if (record.state !== 'invoked') {
       throw new CircuitAdmissionRequired('no provider call was made under this admission');
+    }
+    record.result = deepFrozenCopy(result);
+    record.state = 'settled';
+    return mintSettled(record);
+  }
+
+  #refuse(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission {
+    const record = this.#own(redemptionRecord(redemption));
+    if (record.state !== 'redeemed' || record.target !== null) {
+      throw new CircuitAdmissionRequired(
+        'only an admission no adapter was authorised for can be refused',
+      );
+    }
+    if (result?.outcome !== 'rejected' || result.failure?.origin !== 'local') {
+      throw new CircuitAdmissionRequired('a refusal must be a local rejection');
     }
     record.result = deepFrozenCopy(result);
     record.state = 'settled';

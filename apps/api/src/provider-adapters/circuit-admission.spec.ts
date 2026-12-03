@@ -390,3 +390,69 @@ describe('settling and recording: the result comes from the ledger, once', () =>
     expect(touched).toEqual([]);
   });
 });
+
+// R-9 (03-Dec-2026): a local refusal before any adapter is chosen settles without a provider call.
+describe('refusing: a local rejection settles an admission no adapter was authorised for (R-9)', () => {
+  const refusal = (sub = submission()): ProviderSubmissionResult => ({
+    outcome: 'rejected',
+    submissionId: sub.submissionId,
+    correlationId: sub.correlationId,
+    failure: {
+      category: 'INVALID_RECIPIENT',
+      message: 'The recipient is not permitted for a real provider on this deployment',
+      retryable: false,
+      providerCode: null,
+      origin: 'local',
+    },
+    latencyMs: 0,
+  });
+
+  it('settles once, and the result is recordable exactly once', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const settled = l.redeemer.refuse(redemption, refusal());
+    expect(Object.isFrozen(settled.result)).toBe(true);
+    expect(() => l.redeemer.refuse(redemption, refusal())).toThrow(CircuitAdmissionRequired);
+    expect(l.issuer.takeForRecording(settled)).toMatchObject({
+      providerId: A,
+      result: refusal(),
+    });
+    expect(() => l.issuer.takeForRecording(settled)).toThrow('settled submission already recorded');
+  });
+
+  it('cannot refuse once an adapter has been authorised (a provider call may follow)', () => {
+    const l = ledger();
+    const { redemption } = permitted(l, new Recorder());
+    expect(() => l.redeemer.refuse(redemption, refusal())).toThrow(
+      'only an admission no adapter was authorised for can be refused',
+    );
+  });
+
+  it('cannot fabricate an acceptance or a provider-origin failure', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const local = refusal();
+    const providerOrigin = {
+      ...local,
+      ...(local.outcome === 'rejected'
+        ? { failure: { ...local.failure, origin: 'provider' as const } }
+        : {}),
+    } as ProviderSubmissionResult;
+    for (const result of [accepted(), providerOrigin]) {
+      expect(() => l.redeemer.refuse(redemption, result)).toThrow(
+        'a refusal must be a local rejection',
+      );
+    }
+    // Neither attempt consumed the redemption.
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
+  it("another ledger's redemption is refused", () => {
+    const one = ledger();
+    const two = ledger();
+    const redemption = one.redeemer.redeem(one.issuer.issue(grant()), submission());
+    expect(() => two.redeemer.refuse(redemption, refusal())).toThrow(
+      'not a redemption of this ledger',
+    );
+  });
+});

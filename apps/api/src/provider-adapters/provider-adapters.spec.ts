@@ -197,7 +197,12 @@ class FakeAdapter extends GuardedProviderAdapter {
  */
 function rig(
   timer: SubmissionTimer = new VirtualTimer(),
-  options: { adapters?: GuardedProviderAdapter[]; submissionTimeoutMs?: number } = {},
+  options: {
+    adapters?: GuardedProviderAdapter[];
+    submissionTimeoutMs?: number;
+    /** R-9: the executor's permitted real-provider recipients (default none). */
+    permittedRealRecipients?: readonly string[];
+  } = {},
 ) {
   const ledger = new CircuitAdmissions(timer, { submissionTimeoutMs: options.submissionTimeoutMs });
   const issuer = ledger.claimIssuer();
@@ -206,6 +211,8 @@ function rig(
     ledger,
     // R-2: the registry must match PROVIDER_ADAPTER_KEYS; SMPP is present and disabled.
     withDisabledSmpp(options.adapters ?? [new SimulatorAdapter(timer)]),
+    undefined,
+    { permittedRealRecipients: options.permittedRealRecipients },
   );
   const admit = (overrides: Partial<AdmissionGrant> = {}) =>
     issuer.issue({
@@ -676,11 +683,15 @@ describe('ProviderSubmissionExecutor — normalization', () => {
 
 // R-2 (03-Dec-2026): the registered SMPP adapter, as a disabled deployment builds it.
 describe('the generic SMPP adapter, registered and disabled (R-2)', () => {
-  it('a submission admitted for smpp with no profile is refused locally (CONFIGURATION_ERROR); nothing is sent', async () => {
-    const { result } = await run(undefined, PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS, {
-      adapterKey: 'smpp',
-    });
-    expect(result).toMatchObject({
+  it('a permitted submission admitted for smpp with no profile is refused locally (CONFIGURATION_ERROR)', async () => {
+    const timer = new VirtualTimer();
+    const recipient = '+919000000001';
+    const { executor, admit } = rig(timer, { permittedRealRecipients: [recipient] });
+    const settled = await executor.execute(
+      admit({ adapterKey: 'smpp' }),
+      submission({ recipient }),
+    );
+    expect(settled.result).toMatchObject({
       outcome: 'rejected',
       failure: { category: 'CONFIGURATION_ERROR', origin: 'local' },
     });
@@ -692,6 +703,79 @@ describe('the generic SMPP adapter, registered and disabled (R-2)', () => {
     await expect(
       executor.execute(admit({ adapterKey: 'smpp' }), submission(), 'SUCCESS'),
     ).rejects.toBeInstanceOf(ProviderAdapterVariantRefused);
+  });
+});
+
+// R-9 (03-Dec-2026): QA-only permitted recipients, enforced for every non-simulator adapter.
+describe('R-9: a real provider sends only to a permitted recipient', () => {
+  const PERMITTED = '+919000000001';
+  function realRig(permitted: readonly string[]) {
+    const calls: string[] = [];
+    const real = new FakeAdapter({
+      adapterKey: 'smpp',
+      submit: async (_context, s) => {
+        calls.push(s.submissionId);
+        return {
+          outcome: 'accepted',
+          submissionId: s.submissionId,
+          correlationId: s.correlationId,
+          providerMessageId: 'pm-1',
+          latencyMs: 1,
+        };
+      },
+    });
+    const timer = new VirtualTimer();
+    const r = rig(timer, {
+      adapters: [new SimulatorAdapter(timer), real],
+      permittedRealRecipients: permitted,
+    });
+    return { ...r, calls };
+  }
+
+  it.each([
+    ['not on the list', [PERMITTED], '+919000000002'],
+    ['with no list at all (fail closed)', [], PERMITTED],
+    ['not an E.164 number', [PERMITTED], 'simulator:test-recipient'],
+  ])(
+    'a recipient %s is refused INVALID_RECIPIENT (local); the adapter is never called',
+    async (_n, permitted, recipient) => {
+      const { executor, admit, calls } = realRig(permitted);
+      const settled = await executor.execute(
+        admit({ adapterKey: 'smpp' }),
+        submission({ recipient }),
+      );
+      expect(settled.result).toMatchObject({
+        outcome: 'rejected',
+        failure: { category: 'INVALID_RECIPIENT', origin: 'local', retryable: false },
+      });
+      expect(calls).toEqual([]);
+      expect(JSON.stringify(settled.result)).not.toContain(recipient.replace(/^\+/, ''));
+    },
+  );
+
+  it('a permitted recipient reaches the adapter, with or without its +', async () => {
+    for (const recipient of [PERMITTED, PERMITTED.slice(1)]) {
+      const { executor, admit, calls } = realRig([PERMITTED]);
+      const settled = await executor.execute(
+        admit({ adapterKey: 'smpp' }),
+        submission({ recipient }),
+      );
+      expect(settled.result).toMatchObject({ outcome: 'accepted', providerMessageId: 'pm-1' });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('the simulator is not affected by the list', async () => {
+    const { executor, admit } = realRig([]);
+    const settled = await executor.execute(admit(), submission(), 'SUCCESS');
+    expect(settled.result.outcome).toBe('accepted');
+  });
+
+  it('a refused submission is settled once and can be recorded like any other', async () => {
+    const { executor, admit, ledger } = realRig([]);
+    void ledger;
+    const settled = await executor.execute(admit({ adapterKey: 'smpp' }), submission());
+    expect(Object.isFrozen(settled.result)).toBe(true);
   });
 });
 

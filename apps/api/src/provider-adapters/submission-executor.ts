@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import {
   PROVIDER_FAILURE_CATEGORIES,
+  SIMULATOR_ADAPTER_KEY,
   PROVIDER_HEALTH_DEFAULTS,
   RETRYABLE_FAILURE_CATEGORIES,
   type ParsedWebhookRequest,
@@ -76,17 +77,27 @@ export class ProviderSubmissionExecutor {
   readonly #redeemer: AdmissionRedeemer;
   readonly #registry: ProviderAdapterRegistry;
   readonly #metrics: MetricsService | undefined;
+  readonly #permittedRealRecipients: ReadonlySet<string>;
 
+  /**
+   * `options.permittedRealRecipients` (R-9, `REAL_PROVIDER_PERMITTED_RECIPIENTS`): the only
+   * recipients any non-simulator adapter may be asked to send to. Fail closed: absent or
+   * empty, no real-provider submission is permitted at all.
+   */
   constructor(
     timer: SubmissionTimer,
     admissions: CircuitAdmissions,
     adapters: readonly GuardedProviderAdapter[],
     metrics?: MetricsService,
+    options: { readonly permittedRealRecipients?: readonly string[] } = {},
   ) {
     this.#timer = timer;
     this.#redeemer = admissions.claimRedeemer();
     this.#registry = new ProviderAdapterRegistry(adapters);
     this.#metrics = metrics;
+    this.#permittedRealRecipients = new Set(
+      (options.permittedRealRecipients ?? []).map(recipientDigits).filter((d) => d !== null),
+    );
   }
 
   /** The registered adapter keys (for the `422` an unregistered key is answered with). */
@@ -167,6 +178,25 @@ export class ProviderSubmissionExecutor {
     const adapter = this.#target(redemption.adapterKey, variant, (a, v) =>
       a.forBehavior(v as SimulatorBehavior),
     );
+    // R-9: a real (non-simulator) provider is asked to send only to a permitted recipient.
+    // Decided before any permit exists, so the adapter is never authorised or called.
+    if (
+      redemption.adapterKey !== SIMULATOR_ADAPTER_KEY &&
+      !this.#permittedRealRecipients.has(recipientDigits(submission.recipient) ?? '')
+    ) {
+      const refused = rejected(
+        submission,
+        'INVALID_RECIPIENT',
+        'The recipient is not permitted for a real provider on this deployment',
+        0,
+      );
+      const settled = this.#redeemer.refuse(redemption, refused);
+      this.#metrics?.providerSubmissions.inc({
+        channel: redemption.channel,
+        outcome: 'invalid_recipient',
+      });
+      return settled;
+    }
     const permit = this.#redeemer.authorize(redemption, adapter);
     const result = await this.#run(adapter, redemption, submission, permit);
     const settled = this.#redeemer.settle(redemption, result);
@@ -303,6 +333,13 @@ export class ProviderSubmissionExecutor {
     }
     return normalize(raced, submission, elapsed());
   }
+}
+
+/** The digits of an E.164 number (`+` optional), or null when it is not one. */
+function recipientDigits(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const match = /^\+?([1-9][0-9]{5,14})$/.exec(value.trim());
+  return match ? match[1]! : null;
 }
 
 /**

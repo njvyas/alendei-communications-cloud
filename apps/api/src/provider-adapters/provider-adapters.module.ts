@@ -1,5 +1,6 @@
 import { Logger, Module } from '@nestjs/common';
 
+import { AppConfigService } from '../config/app-config.service';
 import { MetricsService } from '../observability/metrics.service';
 import {
   SIMULATOR_WEBHOOK_KEY_SOURCE,
@@ -52,6 +53,7 @@ import { RealSubmissionTimer, SUBMISSION_TIMER, type SubmissionTimer } from './s
         webhookKey: SimulatorWebhookKeySourceFn,
         smppRuntime: SmppRuntime,
         smppLifecycle: SmppLifecycle,
+        config: AppConfigService,
         metrics?: MetricsService,
       ) => {
         const smppLogger = new Logger('SmppAdapter');
@@ -78,6 +80,8 @@ import { RealSubmissionTimer, SUBMISSION_TIMER, type SubmissionTimer } from './s
             smpp,
           ],
           metrics,
+          // R-9: real (non-simulator) providers send only to these; empty refuses them all.
+          { permittedRealRecipients: config.realProviderPermittedRecipients },
         );
       },
       inject: [
@@ -86,6 +90,7 @@ import { RealSubmissionTimer, SUBMISSION_TIMER, type SubmissionTimer } from './s
         SIMULATOR_WEBHOOK_KEY_SOURCE,
         SMPP_RUNTIME,
         SmppLifecycle,
+        AppConfigService,
         { token: MetricsService, optional: true },
       ],
     },
