@@ -89,6 +89,15 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(operatorRef)',
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(userRef)',
       'apps/api/src/common/http/http.module.ts: secrets.resolve(config.secrets.jwtSecretRef)',
+      // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+      // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+      // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+      // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+      // Provider code does not import the secrets module: the cache is injected.
+      // The call is the injected `ProviderCredentialCache.resolve(credentialRef)`; the adapter
+      // never holds SecretsPort. This deviates from ADR-017 §2 item 2 (executor-side, per call):
+      // an SMPP session binds once, not per submission.
+      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: bindSecrets.resolve(ref)',
       'apps/api/src/webhooks/webhook-key-material.module.ts: secrets.resolve(reference)',
     ]);
   });
@@ -105,6 +114,14 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/openapi/accepted-credentials.decorator.ts: AcceptedCredentials',
       'apps/api/src/openapi/accepted-credentials.decorator.ts: CREDENTIALS',
       'apps/api/src/openapi/accepted-credentials.decorator.ts: Credential',
+      // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+      // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+      // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+      // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+      // Provider code does not import the secrets module: the cache is injected.
+      'apps/api/src/provider-adapters/smpp/profile.ts: SMPP_CREDENTIAL_REFERENCE',
+      'apps/api/src/provider-adapters/smpp/session.ts: SmppBindSecret',
+      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecretSource',
       'packages/db/src/cli/role-reconcile.ts: RoleCredential', // database role passwords (deployment plane)
     ]);
   });
@@ -143,6 +160,28 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
         'packages/contracts/src/providers.ts: passwd',
         'packages/contracts/src/providers.ts: password',
         'packages/contracts/src/providers.ts: secret',
+        // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+        // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+        // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+        // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+        // Provider code does not import the secrets module: the cache is injected.
+        'apps/api/src/provider-adapters/smpp/profile.ts: SMPP_CREDENTIAL_REFERENCE',
+        'apps/api/src/provider-adapters/smpp/profile.ts: credentialRef',
+        'apps/api/src/provider-adapters/smpp/session.ts: BIND_PASSWORD',
+        'apps/api/src/provider-adapters/smpp/session.ts: SmppBindSecret',
+        'apps/api/src/provider-adapters/smpp/session.ts: bind_secret_unavailable',
+        'apps/api/src/provider-adapters/smpp/session.ts: bind_secret_unusable',
+        'apps/api/src/provider-adapters/smpp/session.ts: credential',
+        'apps/api/src/provider-adapters/smpp/session.ts: invalidateCredential',
+        'apps/api/src/provider-adapters/smpp/session.ts: password',
+        'apps/api/src/provider-adapters/smpp/session.ts: secret',
+        'apps/api/src/provider-adapters/smpp/smpp-transport.ts: password',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecret',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: bindSecrets',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credential',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credentialRef',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: invalidateCredential',
       ].sort(),
     );
   });
@@ -152,7 +191,12 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       files
         .filter((f) => /provider_?credentials?|providerCredentials?/i.test(f.text))
         .map((f) => f.rel),
-    ).toEqual([]);
+    ).toEqual([
+      // SMS R1 W1-6/W1-7 (owner item 4): resolution of a provider credential REFERENCE inside
+      // the secrets module (M2-AR-2, -4, -5). No table, column or stored value: the migration
+      // check below still forbids `provider_credentials` in every migration.
+      'apps/api/src/secrets/provider-credential.ts',
+    ]);
     const dir = join(ROOT, 'packages/db/migrations');
     const migrations = readdirSync(dir)
       .filter((n) => /^\d{4}_.*\.sql$/.test(n))

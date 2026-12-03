@@ -49,6 +49,8 @@ const LEDGER = 'provider-adapters/circuit-admission.ts';
 const MODULE = 'provider-adapters/provider-adapters.module.ts';
 const SIMULATOR = 'provider-adapters/simulator.adapter.ts';
 const REGISTRY = 'provider-adapters/adapter-registry.ts';
+/** SMS R1 W1-7: the generic SMPP adapter (key `smpp`), not registered in Wave 1. */
+const SMPP_ADAPTER = 'provider-adapters/smpp/smpp.adapter.ts';
 /** Phase 5.0 PR-C: the webhook ingress pipeline (verification and parsing only). */
 const INGRESS = 'webhooks/webhook-ingress.service.ts';
 
@@ -93,6 +95,10 @@ const IMPORT_RULES: Readonly<Record<string, Allowlist>> = {
     [MODULE]: ['*'],
     [EXECUTOR]: ['*'],
     [SIMULATOR]: ['*'],
+    // SMS R1 W1-7 (owner authorisation B-1, 27-Nov-2026): the generic SMPP adapter extends the
+    // guarded base, and nothing else. It is constructed nowhere in the application (Wave 1: not
+    // registered), so the construction rule below is unchanged.
+    [SMPP_ADAPTER]: ['GuardedProviderAdapter', 'AdapterSubmitOptions'],
     [REGISTRY]: ['*'],
     [STORE]: ['*'],
   },
@@ -103,6 +109,10 @@ const IMPORT_RULES: Readonly<Record<string, Allowlist>> = {
     'messages/dispatch/dispatcher.service.ts': ['ProviderSubmissionExecutor'],
     [INGRESS]: ['ProviderSubmissionExecutor', 'WebhookVerificationUnavailable'],
   },
+  // SMS R1 (owner decision 27-Nov-2026): the SMPP adapter is unregistered and inactive. No
+  // application file may import it — so none can construct it; registering it is a reviewed
+  // change to this rule (specs, which construct it for AM-1, are not application code).
+  [SMPP_ADAPTER]: {},
   [MODULE]: {
     'providers/providers.module.ts': ['ProviderAdaptersModule'],
     'messages/messages.module.ts': ['ProviderAdaptersModule'],
@@ -201,7 +211,22 @@ function scan({ program, options, host }: Built, fileName: string, rules: Rules 
       ) {
         return true;
       }
-      return (checker.getBaseTypes(type as ts.InterfaceType) ?? []).some(walk);
+      // SMS R1 W1-6: base types are read only from a class or interface, and a generic
+      // instantiation (`EventEmitter<…>`, a type reference) is walked through its target.
+      // Calling getBaseTypes on anything else is a TypeScript debug failure; it cannot be a
+      // GuardedProviderAdapter subclass either, so it is not one.
+      const target =
+        type.flags & ts.TypeFlags.Object &&
+        (type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
+          ? (type as ts.TypeReference).target
+          : type;
+      if (
+        !(target.flags & ts.TypeFlags.Object) ||
+        !((target as ts.ObjectType).objectFlags & ts.ObjectFlags.ClassOrInterface)
+      ) {
+        return false;
+      }
+      return (checker.getBaseTypes(target as ts.InterfaceType) ?? []).some(walk);
     };
     return walk(checker.getTypeAtLocation(owner));
   }
@@ -293,7 +318,11 @@ function scan({ program, options, host }: Built, fileName: string, rules: Rules 
         checkMember(node, checker.getPropertyOfType(type, nameNode.text));
       }
     } else if (ts.isNewExpression(node)) {
-      const key = constructedKey(resolved(checker.getSymbolAtLocation(node.expression)));
+      // SMS R1: when the constructor is reached through a binding (a destructured dynamic
+      // import, a local alias), the symbol is not the class; the constructed instance's type is.
+      const key =
+        constructedKey(resolved(checker.getSymbolAtLocation(node.expression))) ??
+        constructedKey(checker.getTypeAtLocation(node).getSymbol());
       if (key && !allowed(rules.construction[key], rel)) at(node, `constructs ${key}`);
     } else if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       const bindings = node.importClause?.namedBindings;
@@ -428,6 +457,24 @@ export class Leak extends SimulatorAdapter {
   leak() { return this.submit({} as never, {} as never, {} as never); }
 }`,
     expect: ['references GuardedProviderAdapter.submit'],
+  },
+  'providers/rogue-smpp.ts': {
+    code: `import { SmppAdapter } from '../provider-adapters/smpp/smpp.adapter';
+export const make = () => new SmppAdapter({} as never);`,
+    expect: [
+      'imports provider-adapters/smpp/smpp.adapter.ts',
+      'constructs GuardedProviderAdapter subclass',
+    ],
+  },
+  'provider-adapters/rogue-smpp-module.ts': {
+    code: `export async function go() {
+  const { SmppAdapter } = await import('./smpp/smpp.adapter');
+  return new SmppAdapter({} as never);
+}`,
+    expect: [
+      'imports provider-adapters/smpp/smpp.adapter.ts',
+      'constructs GuardedProviderAdapter subclass',
+    ],
   },
   'providers/rogue-reexport.ts': {
     code: `export { ProviderAdapterRegistry } from '../provider-adapters/adapter-registry';`,
