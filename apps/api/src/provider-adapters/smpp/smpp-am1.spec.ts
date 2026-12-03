@@ -921,6 +921,65 @@ describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
     }
   });
 
+  it('an unanswered written part ends with the adapter, before a racing executor timer (review R8-F4)', async () => {
+    // The response timeout (10 s) exceeds the submission's: the part's wait is capped at the
+    // adapter deadline (timeout - margin), so the adapter answers before the executor would.
+    const timeoutMs = PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS;
+    const { fake, adapter, send } = await setup({}, { responseTimeoutMs: 10_000 });
+    try {
+      adapter.warm(PROVIDER);
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+      fake.script({ kind: 'silent' });
+      const executorTimer = new Promise<'executor'>((resolve) =>
+        setTimeout(() => resolve('executor'), timeoutMs),
+      );
+      const winner = await Promise.race([send(timeoutMs), executorTimer]);
+      expect(winner).not.toBe('executor');
+      const r = rejected(winner as Exclude<typeof winner, 'executor'>);
+      expect(r.failure).toMatchObject({ category: 'TIMEOUT' });
+      expect(fake.submits).toHaveLength(1); // written once, never resent
+      expect(r.latencyMs).toBeLessThan(timeoutMs);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('a non-finite or too-short timeout given to submit directly is refused before anything is written (review R8-F4)', async () => {
+    const { fake, adapter } = await setup();
+    try {
+      adapter.warm(PROVIDER);
+      await until(() => adapter.sessionState(PROVIDER) === 'bound', 5_000, 'bound');
+      const direct = adapter as unknown as {
+        submit(
+          c: typeof context,
+          s: ProviderSubmission,
+          o: { timeoutMs: number },
+        ): Promise<ProviderSubmissionResult>;
+      };
+      const submission: ProviderSubmission = {
+        submissionId: '01900000-0000-7000-8000-0000000000b9',
+        correlationId: 'r8-direct',
+        channel: 'sms',
+        recipient: RECIPIENT,
+        content: { text: 'R8' },
+        sms: { dlt: DLT_R8, encoding: 'GSM-7', segments: 1 },
+      };
+      for (const timeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, -1, 750]) {
+        const r = rejected(await direct.submit(context, submission, { timeoutMs }));
+        expect(r.failure).toMatchObject({
+          category: 'CONFIGURATION_ERROR',
+          origin: 'local',
+          message: 'The submission timeout is too short for SMPP submission',
+        });
+      }
+      expect(fake.submits).toHaveLength(0);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
   it('refuses a submission timeout that leaves no room for the margin and one response', () => {
     expect(() =>
       assertSmppTimeoutRelationship(PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS),
