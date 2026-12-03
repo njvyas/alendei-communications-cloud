@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type Redis from 'ioredis';
 
+import { safeErrorFacts } from '../common/errors/safe-error-facts';
 import { AppConfigService } from '../config/app-config.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { RedisKeyBuilder } from '../redis/redis-keys';
@@ -89,10 +90,13 @@ export class WebhookRateLimiter {
       }
       return { allowed: true };
     } catch (error) {
+      // Gemini review F-03: the error's class name and fixed-alphabet code only, never its
+      // message (which can carry input-derived text, such as a key or an address).
+      const facts = safeErrorFacts(error);
       this.logger.warn(
-        `webhook ingress rate limiting degraded — Redis unavailable, allowing the request: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        `webhook ingress rate limiting degraded — Redis unavailable, allowing the request (${
+          facts.errorName
+        }${facts.errorCode ? ` ${facts.errorCode}` : ''})`,
       );
       return { allowed: true };
     }

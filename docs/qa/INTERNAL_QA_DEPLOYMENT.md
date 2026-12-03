@@ -61,14 +61,66 @@ server {
 
 With exactly this one proxy, `TRUSTED_PROXY_HOPS=1`.
 
-**Phase 5.0 webhook ingress (OD-19) — required before `DELIVERY_WEBHOOKS_ENABLED=true`:** the ingress path segment after `/webhooks/providers/` is a provider's ingress key. nginx's default `combined` log format records the full request line, and its error log records it on upstream failures. Install `deploy/nginx/acc-webhook-ingress-redaction.conf` (the `map` and `log_format` in `http {}`, the `location ~ ^/api/v1/webhooks/providers/` block in this `server {}` above `location /api/`), `nginx -t`, reload, then verify on the host and record the result:
+**Phase 5.0 webhook ingress (OD-19) — required before `DELIVERY_WEBHOOKS_ENABLED=true`:** the ingress path segment after `/webhooks/providers/` is a provider's ingress key, and the header form carries a key in `X-Acc-Webhook-Ingress-Key`. nginx's default `combined` log format records the full request line, its error log records it on upstream failures, and a request nginx rejects before it selects a location (header too large, URI too long) is logged with the server-level format (remediation G-2, G-4, G-5). Install `deploy/nginx/acc-webhook-ingress-redaction.conf`: the `map` and the three `log_format`s in `http {}`; in the `server {}` block above, the server-level directives (replacing any other server-level `access_log`/`error_log`) and the three ingress locations **above** `location /api/` — exactly as shipped (a unit test checks that these lines match the shipped file):
+
+```nginx
+  access_log /var/log/nginx/access.log acc_redacted;
+  error_log  /var/log/nginx/error.log error;
+
+  location ~* ^/api/v1/webhooks/providers/?$ {
+    access_log /var/log/nginx/access.log acc_ingress_header;
+    error_log  /var/log/nginx/error.log crit;
+    client_max_body_size 64k;
+    proxy_pass http://127.0.0.1:3001;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+  location ~* ^/api/v1/webhooks/providers/[^/]+/?$ {
+    access_log /var/log/nginx/access.log acc_ingress_key;
+    error_log  /var/log/nginx/error.log crit;
+    client_max_body_size 64k;
+    proxy_pass http://127.0.0.1:3001;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+  location ~* ^/api/(?:.*/)?(?:webhooks?(?:/|$)|.*%|.*\x5c) {
+    access_log /var/log/nginx/access.log acc_redacted;
+    error_log  /var/log/nginx/error.log crit;
+    return 404;
+  }
+```
+
+Then `nginx -t`, reload, and verify on the host through the real HTTPS endpoint with the full probe set (G-3: both forms, a query string, an upper-case, an encoded, a double-encoded, a doubled-slash and an encoded-backslash variant, an over-long header and an over-long URI, each request also carrying a signature header, a bearer token and a body with an MSISDN-shaped value and message text). Record the output as evidence:
 
 ```bash
-probe="od19-$(openssl rand -hex 8)"
-curl -sk -o /dev/null -X POST "https://<QA address>/api/v1/webhooks/providers/$probe" -H 'content-type: application/json' --data '{}'
-sudo grep -c "$probe" /var/log/nginx/*.log   # must print 0 for every file
-sudo tail -n 3 /var/log/nginx/access.log      # shows /api/v1/webhooks/providers/:providerKey
+Q="https://<QA address>"; r() { openssl rand -hex 8; }
+K1="od19k1-$(r)"; K2="od19k2-$(r)"; HK="od19h-$(r)"; K5="od19k5-$(r)"; K6="od19k6-$(r)"
+K7="od19k7-$(r)"; K8="od19k8-$(r)"; K9="od19k9-$(r)"; KA="od19ka-$(r)"; KB="od19kb-$(r)"
+SIG="od19sig-$(r)"; TOK="od19tok-$(r)"; MSISDN="+919900$(shuf -i 100000-999999 -n 1)"; TEXT="od19-text-$(r)"
+PAD="$(head -c 9000 /dev/zero | tr '\0' 'a')"
+p() { curl -sk --path-as-is -o /dev/null -w '%{http_code} ' -X POST -H 'content-type: application/json' \
+        -H "Authorization: Bearer $TOK" -H "X-Vendor-Signature: $SIG" -H "X-Acc-Sim-Signature: t=1,v1=$SIG" \
+        --data "{\"to\":\"$MSISDN\",\"text\":\"$TEXT\"}" "$@"; }
+p "$Q/api/v1/webhooks/providers/$K1"                                            # URL form
+p "$Q/api/v1/webhooks/providers/$K2?token=$K2"                                  # URL form + query
+p -H "X-Acc-Webhook-Ingress-Key: $HK" "$Q/api/v1/webhooks/providers?token=$HK"  # header form + query
+p "$Q/API/V1/WEBHOOKS/PROVIDERS/$K5"                                            # upper case
+p "$Q/api/v1/webhooks/provider%73/$K6"                                          # encoded
+p "$Q/api/v1/w%2565bhooks/providers/$K9"                                        # double-encoded
+p "$Q/api/v1/webhooks//providers/$KA"                                           # doubled slash
+p "$Q/api/v1/webhooks%5Cproviders%5C$KB"                                       # encoded backslash (WR-2)
+p -H "X-Pad: $PAD" "$Q/api/v1/webhooks/providers/$K7"                           # header too large (400)
+p "$Q/api/v1/webhooks/providers/$K8?pad=$PAD"; echo                             # URI too long (414)
+for v in "$K1" "$K2" "$HK" "$K5" "$K6" "$K7" "$K8" "$K9" "$KA" "$KB" "$SIG" "$TOK" "$MSISDN" "$TEXT"; do
+  printf '%s proxy:%s api:%s\n' "${v:0:8}" "$(sudo cat /var/log/nginx/*.log | grep -cF -- "$v")" \
+    "$($C logs api 2>&1 | grep -cF -- "$v")"
+done                                           # every count must be 0
+sudo tail -n 9 /var/log/nginx/access.log       # only /api/v1/webhooks/providers, …/:providerKey, [redacted-ingress], "-  -"
 ```
+
+`$C` is the compose command of §6. Before the flag is set, also complete the proxy-hop inventory (G-7): list every load balancer, CDN, WAF or other proxy in front of this nginx, and for each record whether it logs request URLs. Each hop must be shown not to log the URL, or providers on that path must use the header form only (`DELIVERY_OUTCOMES.md` §3a, AC-4). On the QA host as specified here nginx is the only hop.
 
 Applying this to the QA host is a separate, owner-authorised operator step.
 
