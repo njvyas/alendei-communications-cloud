@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import {
   calculateSmsSegments,
+  PROVIDER_SUBMISSION_DEFAULTS,
   type ProviderAdapterContext,
   type ProviderSubmission,
   type ProviderSubmissionResult,
@@ -17,8 +18,17 @@ import { signHttpReceipt } from '../http-receipt/http-receipt';
 import { validateHttpReceiptProfile, type HttpReceiptProfile } from '../http-receipt/profile';
 import { RealSubmissionTimer } from '../submission-timer';
 import { validateSmppProfile, type SmppProfile } from './profile';
-import type { SmppReceiptRecord, SmppSessionEvent } from './session';
-import { SmppAdapter, type SmppProviderConfig } from './smpp.adapter';
+import {
+  SMPP_MIN_SUBMIT_RESPONSE_MS,
+  type SmppReceiptRecord,
+  type SmppSessionEvent,
+} from './session';
+import {
+  assertSmppTimeoutRelationship,
+  SMPP_EXECUTOR_MARGIN_MS,
+  SmppAdapter,
+  type SmppProviderConfig,
+} from './smpp.adapter';
 
 /**
  * AM-1 — the first end-to-end demonstration of the generic SMPP engine, against the
@@ -204,6 +214,9 @@ async function harness(): Promise<Harness> {
       circuitPolicyVersion: 1,
     });
     const permit = redeemer.authorize(redeemer.redeem(admission, submission), adapter);
+    // R-8: a submission never starts a session; in production `warmAll` does at start-up.
+    // The harness starts the provider's session here, as warming would have.
+    adapter.session(providerId);
     const result = await adapter.send(context, submission, {
       timeoutMs: options.timeoutMs ?? 2_000,
       permit,
@@ -721,5 +734,124 @@ describe('AM-1: bind credential handling', () => {
       await adapter.closeAll();
       await fake.stop();
     }
+  });
+});
+
+describe('AM-1: R-8 connection lifecycle and timeout relationships', () => {
+  const context = {
+    providerId: PROVIDER,
+    adapterKey: 'smpp',
+    channel: 'sms' as const,
+    capabilities: {},
+  };
+  const DLT_R8 = DLT;
+
+  async function setup() {
+    const bindSecret = randomBytes(4).toString('hex');
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
+    const secrets: SecretsPort = { backend: 'env', resolve: async () => bindSecret };
+    const adapter = new SmppAdapter({
+      providers: new Map([
+        [PROVIDER, { smpp: smppProfile(fake.port) }],
+        [PROVIDER_SAR, { smpp: smppProfile(fake.port, { concatenation: 'sar' }) }],
+      ]),
+      bindSecrets: new ProviderCredentialCache(secrets, { now: () => performance.now() }),
+      receiptKeys: async () => [],
+    });
+    const ledger = new CircuitAdmissions(new RealSubmissionTimer());
+    const issuer = ledger.claimIssuer();
+    const redeemer = ledger.claimRedeemer();
+    const send = (timeoutMs: number) => {
+      const submission: ProviderSubmission = {
+        submissionId: '01900000-0000-7000-8000-0000000000b8',
+        correlationId: 'r8',
+        channel: 'sms',
+        recipient: RECIPIENT,
+        content: { text: 'R8' },
+        sms: { dlt: DLT_R8, encoding: 'GSM-7', segments: 1 },
+      };
+      const admission = issuer.issue({
+        providerId: PROVIDER,
+        adapterKey: 'smpp',
+        channel: 'sms',
+        capabilities: {},
+        ticket: { generation: 1, probeId: null },
+        circuitPolicyVersion: 1,
+      });
+      const permit = redeemer.authorize(redeemer.redeem(admission, submission), adapter);
+      return adapter.send(context, submission, { timeoutMs, permit });
+    };
+    return { fake, adapter, send };
+  }
+
+  it('a submission never opens a connection: with no warmed session it is not_sent, and nothing connects', async () => {
+    const { fake, adapter, send } = await setup();
+    try {
+      const r = rejected(await send(2_000));
+      expect(r.failure).toMatchObject({
+        category: 'PROVIDER_ERROR',
+        origin: 'local',
+        message: 'SMPP submission not sent (not_bound)',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fake.connections).toBe(0);
+      expect(fake.submits).toHaveLength(0);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('warmAll starts every configured session once; after closeAll nothing is restarted', async () => {
+    const { fake, adapter, send } = await setup();
+    try {
+      expect(adapter.warmAll()).toBe(2);
+      await until(() => adapter.session(PROVIDER)!.state === 'bound', 5_000, 'bound');
+      await until(() => adapter.session(PROVIDER_SAR)!.state === 'bound', 5_000, 'bound');
+      expect(fake.connections).toBe(2);
+      expect(adapter.warmAll()).toBe(2); // idempotent: no new connection
+      expect(fake.connections).toBe(2);
+      accepted(await send(2_000));
+      await adapter.closeAll();
+      expect(adapter.session(PROVIDER)!.state).toBe('closed');
+      adapter.warmAll();
+      expect(adapter.session(PROVIDER)!.state).toBe('closed');
+      const r = rejected(await send(2_000));
+      expect(r.failure.message).toBe('SMPP submission not sent (closed)');
+      expect(fake.connections).toBe(2);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('ends before the executor would: an unbound submission is not_sent inside the admission timeout', async () => {
+    // The adapter's time comes from the admission (the executor's timeout), not the caller.
+    const { fake, adapter, send } = await setup();
+    fake.refuseBinds = 1_000;
+    try {
+      adapter.warmAll();
+      const timeoutMs = PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS;
+      const r = rejected(await send(timeoutMs));
+      expect(r.failure.message).toBe('SMPP submission not sent (not_bound)');
+      // It waited for a bind until the last moment to write, and no longer.
+      const writeBy = timeoutMs - SMPP_EXECUTOR_MARGIN_MS - SMPP_MIN_SUBMIT_RESPONSE_MS;
+      expect(r.latencyMs).toBeGreaterThanOrEqual(writeBy - 20);
+      expect(r.latencyMs).toBeLessThan(timeoutMs - SMPP_EXECUTOR_MARGIN_MS);
+      expect(fake.submits).toHaveLength(0);
+    } finally {
+      await adapter.closeAll();
+      await fake.stop();
+    }
+  });
+
+  it('refuses a submission timeout that leaves no room for the margin and one response', () => {
+    expect(() =>
+      assertSmppTimeoutRelationship(PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS),
+    ).not.toThrow();
+    expect(() =>
+      assertSmppTimeoutRelationship(SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS),
+    ).toThrow(RangeError);
+    expect(() => assertSmppTimeoutRelationship(Number.NaN)).toThrow(RangeError);
   });
 });

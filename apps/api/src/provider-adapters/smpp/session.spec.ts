@@ -1,5 +1,5 @@
 import type { SmppProfile } from './profile';
-import { SmppSession, type SmppSessionEvent } from './session';
+import { SMPP_MIN_SUBMIT_RESPONSE_MS, SmppSession, type SmppSessionEvent } from './session';
 import type {
   SmppConnection,
   SmppConnectionHandlers,
@@ -150,6 +150,60 @@ describe('SmppSession (scripted connector)', () => {
       reason: 'aborted',
     });
     expect(connections[0]!.submits).toHaveLength(0);
+    await session.close();
+  });
+
+  // R-8 (03-Dec-2026): a part is never written so late that its response cannot arrive.
+  it('never writes a part within SMPP_MIN_SUBMIT_RESPONSE_MS of the deadline: not_sent, nothing written', async () => {
+    const { session, connections } = setup();
+    session.start();
+    await tick(20);
+    expect(session.state).toBe('bound');
+    const deadline = performance.now() + SMPP_MIN_SUBMIT_RESPONSE_MS - 50;
+    await expect(session.submit(PART, deadline)).resolves.toEqual({
+      kind: 'not_sent',
+      reason: 'deadline',
+    });
+    expect(connections[0]!.submits).toHaveLength(0);
+    await session.close();
+  });
+
+  it('waits for a window slot only until the last moment to write, then gives up not_sent', async () => {
+    const { session, connections } = setup({ windowSize: 1 });
+    session.start();
+    await tick(20);
+    const first = session.submit(PART, performance.now() + 5_000);
+    await tick(10);
+    expect(connections[0]!.submits).toHaveLength(1);
+    const started = performance.now();
+    const second = await session.submit(PART, started + SMPP_MIN_SUBMIT_RESPONSE_MS + 150);
+    const waited = performance.now() - started;
+    expect(second).toEqual({ kind: 'not_sent', reason: 'deadline' });
+    expect(waited).toBeGreaterThanOrEqual(100);
+    expect(waited).toBeLessThan(150 + SMPP_MIN_SUBMIT_RESPONSE_MS);
+    expect(connections[0]!.submits).toHaveLength(1); // the second part was never written
+    connections[0]!.submits[0]!({ kind: 'response', commandStatus: 0, messageId: 'a' });
+    await first;
+    await session.close();
+  });
+
+  it("awaits a written part's response for at least SMPP_MIN_SUBMIT_RESPONSE_MS (never less)", async () => {
+    const budgets: number[] = [];
+    const { session, connections } = setup({ responseTimeoutMs: 1_000 });
+    session.start();
+    await tick(20);
+    const c = connections[0]!;
+    const original = c.submitSm.bind(c);
+    c.submitSm = (_part: SmppSubmitSm, budget: number) => {
+      budgets.push(budget);
+      return original();
+    };
+    const pending = session.submit(PART, performance.now() + SMPP_MIN_SUBMIT_RESPONSE_MS + 100);
+    await tick(5);
+    c.submits[0]!({ kind: 'response', commandStatus: 0, messageId: 'z' });
+    await pending;
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0]!).toBeGreaterThanOrEqual(SMPP_MIN_SUBMIT_RESPONSE_MS);
     await session.close();
   });
 

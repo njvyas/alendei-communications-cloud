@@ -50,6 +50,7 @@
  * billing. Customer billing semantics are not changed here.
  */
 import {
+  PROVIDER_SUBMISSION_DEFAULTS,
   type ParsedWebhookRequest,
   type ProviderAdapterCapabilities,
   type ProviderAdapterContext,
@@ -70,6 +71,7 @@ import type { HttpReceiptProfile } from '../http-receipt/profile';
 import type { SmppProfile } from './profile';
 import {
   REAL_SMPP_CLOCK,
+  SMPP_MIN_SUBMIT_RESPONSE_MS,
   type SmppBindSecret,
   type SmppReceiptRecord,
   SmppSession,
@@ -81,6 +83,31 @@ import { smppCommandStatusFailure } from './status-map';
 import { planSmppSubmission } from './submit-plan';
 
 export const SMPP_ADAPTER_KEY = 'smpp';
+
+/**
+ * R-8 (03-Dec-2026): the adapter finishes this long before the executor's own timeout. The
+ * executor and the adapter are given the same `timeoutMs`; if both ran to the same instant the
+ * executor's timer could win and report `TIMEOUT` (settled `outcome_unknown`) for a part the
+ * adapter knows was never written. Ending first keeps the adapter's classification decisive:
+ * `not_sent` stays a clean local failure, and only a written part can become unknown.
+ */
+export const SMPP_EXECUTOR_MARGIN_MS = 250;
+
+/**
+ * The submission timeout must leave room for the margin and for one written part's minimum
+ * response time; checked when the adapter is built, so a change to either cannot silently
+ * make every SMPP submission `not_sent`.
+ */
+export function assertSmppTimeoutRelationship(submissionTimeoutMs: number): void {
+  if (
+    !Number.isFinite(submissionTimeoutMs) ||
+    submissionTimeoutMs <= SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS
+  ) {
+    throw new RangeError(
+      `The provider submission timeout must exceed ${SMPP_EXECUTOR_MARGIN_MS + SMPP_MIN_SUBMIT_RESPONSE_MS} ms for SMPP`,
+    );
+  }
+}
 
 /** One provider's configuration: the SMPP profile and, for trusted receipts, the HTTP profile. */
 export interface SmppProviderConfig {
@@ -150,6 +177,7 @@ export class SmppAdapter extends GuardedProviderAdapter {
       if (smpp.clientReferenceTlvTag !== undefined) tags.add(smpp.clientReferenceTlvTag);
     }
     registerSmppVendorTlvs([...tags].sort((a, b) => a - b));
+    assertSmppTimeoutRelationship(PROVIDER_SUBMISSION_DEFAULTS.TIMEOUT_MS);
     Object.freeze(this);
   }
 
@@ -162,7 +190,20 @@ export class SmppAdapter extends GuardedProviderAdapter {
     return { healthy: this.#sessions.get(context.providerId)?.state === 'bound', latencyMs: 0 };
   }
 
-  /** Starts (or keeps) the provider's session; for start-up warming and the demonstration. */
+  /**
+   * Starts every configured provider's session (R-8: start-up warming, by the lifecycle owner
+   * only). A session is started once: a closed one is not restarted. Returns how many sessions
+   * exist afterwards.
+   */
+  warmAll(): number {
+    for (const providerId of this.#providers.keys()) this.session(providerId);
+    return this.#sessions.size;
+  }
+
+  /**
+   * Starts (or keeps) the provider's session. Called by `warmAll` (and the demonstration);
+   * never by `submit`, which uses only a session that already exists (R-8).
+   */
   session(providerId: string): SmppSession | null {
     const existing = this.#sessions.get(providerId);
     if (existing) return existing;
@@ -196,7 +237,8 @@ export class SmppAdapter extends GuardedProviderAdapter {
     options: AdapterSubmitOptions,
   ): Promise<ProviderSubmissionResult> {
     const started = this.#clock.now();
-    const deadline = started + options.timeoutMs;
+    // R-8: end before the executor does (see SMPP_EXECUTOR_MARGIN_MS).
+    const deadline = started + options.timeoutMs - SMPP_EXECUTOR_MARGIN_MS;
     const elapsed = () => Math.max(0, Math.round(this.#clock.now() - started));
     const reject = (failure: ProviderFailure): ProviderSubmissionResult => ({
       outcome: 'rejected',
@@ -210,11 +252,16 @@ export class SmppAdapter extends GuardedProviderAdapter {
       return reject(local('CONFIGURATION_ERROR', 'The SMPP adapter serves the sms channel only'));
     }
     const config = this.#providers.get(context.providerId);
-    const session = this.session(context.providerId);
-    if (!config || !session) {
+    if (!config) {
       return reject(
         local('CONFIGURATION_ERROR', 'No SMPP profile is configured for this provider'),
       );
+    }
+    // R-8: a submission never opens a connection. Sessions are started by the lifecycle owner
+    // (`warmAll` at start-up); without one, nothing can be sent within a submission's time.
+    const session = this.#sessions.get(context.providerId);
+    if (!session) {
+      return reject(local('PROVIDER_ERROR', 'SMPP submission not sent (not_bound)'));
     }
     const plan = planSmppSubmission({
       profile: config.smpp,
