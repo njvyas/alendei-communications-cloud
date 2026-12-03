@@ -35,6 +35,19 @@ export interface SealArguments {
   readonly reference: string;
 }
 
+/** Maximum bytes read from stdin: a credential is at most 256 bytes once sealed (R1-F2). */
+export const SEAL_STDIN_MAX_BYTES = 1024;
+
+/**
+ * An unexpected argument as it may be shown: only a plain flag name, never a value, so neither
+ * `--secret=<value>` nor a bare value reaches stderr (review finding R1-F1).
+ */
+function describeArgument(arg: string): string {
+  const flag = arg.split('=', 1)[0]!;
+  if (!/^--[a-z][a-z-]{0,30}$/.test(flag)) return '(value withheld)';
+  return arg.includes('=') ? `${flag}=(value withheld)` : flag;
+}
+
 /** `--reference <ref> --secret-stdin`, nothing else (a value passed as an argument is refused). */
 export function parseSealArguments(argv: readonly string[]): SealArguments {
   let reference: string | undefined;
@@ -43,11 +56,7 @@ export function parseSealArguments(argv: readonly string[]): SealArguments {
     const arg = argv[i]!;
     if (arg === '--secret-stdin') secretStdin = true;
     else if (arg === '--reference' && argv[i + 1] !== undefined) reference = argv[++i]!;
-    else {
-      throw new SealCommandError(
-        `unexpected argument ${arg.startsWith('--') ? arg : '(value withheld)'}`,
-      );
-    }
+    else throw new SealCommandError(`unexpected argument ${describeArgument(arg)}`);
   }
   if (!secretStdin) {
     throw new SealCommandError('--secret-stdin is required: the credential is read from stdin');
@@ -64,7 +73,17 @@ export async function readSecret(stream: NodeJS.ReadableStream): Promise<string>
     throw new SealCommandError('pipe the credential on stdin; interactive entry is not supported');
   }
   const chunks: Buffer[] = [];
-  for await (const chunk of stream) chunks.push(Buffer.from(chunk as Buffer));
+  let size = 0;
+  for await (const chunk of stream) {
+    const buffer = Buffer.from(chunk as Buffer);
+    size += buffer.length;
+    if (size > SEAL_STDIN_MAX_BYTES) {
+      for (const c of chunks) c.fill(0);
+      buffer.fill(0);
+      throw new SealCommandError(`stdin must be at most ${SEAL_STDIN_MAX_BYTES} bytes`);
+    }
+    chunks.push(buffer);
+  }
   return Buffer.concat(chunks)
     .toString('utf8')
     .replace(/\r?\n$/, '');
@@ -84,6 +103,9 @@ export async function sealWithConfiguredKek(
     throw new SealCommandError(
       'PROVIDER_CREDENTIAL_KEK_REF must be a <backend>:<locator> reference',
     );
+  }
+  if (reference === kekReference) {
+    throw new SealCommandError('--reference must not be the key-encryption key reference');
   }
   for (const ref of [reference, kekReference]) {
     if (parseSecretReference(ref).backend !== secrets.backend) {
@@ -107,7 +129,7 @@ export async function sealWithConfiguredKek(
 
 async function main(): Promise<void> {
   const { reference } = parseSealArguments(process.argv.slice(2));
-  const backend = process.env.SECRETS_BACKEND ?? 'env';
+  const backend = (process.env.SECRETS_BACKEND ?? 'env').trim().toLowerCase();
   if (backend !== 'env') {
     throw new SealCommandError('only the env secrets backend is implemented');
   }

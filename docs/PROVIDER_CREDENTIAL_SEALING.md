@@ -38,7 +38,8 @@ The 60-second cache and explicit invalidation (M2-AR-4) are unchanged. Errors ar
 
 ### Sealing (`cli/provider-credential-seal.ts`)
 `npm run provider-credential:seal -w @acc/api -- --reference <backend:locator> --secret-stdin`
-- The credential is read from a pipe only. Arguments, prompts and the environment are refused.
+- The credential is read from a pipe only, at most 1 KiB. Arguments, prompts and the environment are refused. An unexpected argument is reported by flag name only, never with its value.
+- The credential's reference may not be the KEK's own reference. The resolver refuses that too.
 - The KEK is resolved exactly as the service resolves it.
 - stdout carries only the envelope. Errors are fixed messages.
 

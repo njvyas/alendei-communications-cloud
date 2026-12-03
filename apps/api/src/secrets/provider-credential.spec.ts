@@ -141,6 +141,14 @@ describe('R-1: provider credentials are sealed, never plaintext', () => {
     });
   });
 
+  it('refuses the key-encryption key reference as a credential reference, without a lookup (R1-F2)', async () => {
+    const { secrets, calls } = port('env', kekEntry);
+    await expect(resolveProviderCredential(secrets, KEK_REF, KEK_REF)).rejects.toMatchObject({
+      code: 'invalid_reference',
+    });
+    expect(calls).toEqual([]);
+  });
+
   it('reports a missing or malformed key-encryption key by code only', async () => {
     const missing = port('env', { [ref]: sealProviderCredential(KEK, ref, value) });
     await expect(resolveProviderCredential(missing.secrets, ref, KEK_REF)).rejects.toMatchObject({
@@ -168,9 +176,20 @@ describe('ProviderCredentialCache (M2-AR-4)', () => {
     now = PROVIDER_CREDENTIAL_CACHE_MAX_MS - 1;
     await cache.resolve(ref);
     expect(resolutions()).toBe(1);
+    // A hit touches neither the credential nor the key-encryption key (R1-F3).
+    expect(calls).toEqual([ref, KEK_REF]);
     now = PROVIDER_CREDENTIAL_CACHE_MAX_MS;
     await cache.resolve(ref);
     expect(resolutions()).toBe(2);
+  });
+
+  it('refuses an invalid key-encryption key reference at construction, unechoed (R1-F2)', () => {
+    const { secrets } = port();
+    for (const kekReference of ['', 'not-a-reference', 'env:', undefined as unknown as string]) {
+      expect(() => new ProviderCredentialCache(secrets, { now: () => 0, kekReference })).toThrow(
+        'The key-encryption key reference must be a <backend>:<locator> reference',
+      );
+    }
   });
 
   it('refuses a cache lifetime above 60 s', () => {

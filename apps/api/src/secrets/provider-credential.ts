@@ -139,6 +139,8 @@ export async function resolveProviderCredential(
 ): Promise<ResolvedCredential> {
   checkReference(secrets, reference);
   checkReference(secrets, kekReference);
+  // The KEK is never a provider credential's own reference (R1-F2).
+  if (reference === kekReference) throw new ProviderCredentialError('invalid_reference');
   let envelope: string;
   try {
     envelope = await secrets.resolve(reference);
@@ -193,6 +195,15 @@ export class ProviderCredentialCache {
     if (!Number.isFinite(ttl) || ttl < 0 || ttl > PROVIDER_CREDENTIAL_CACHE_MAX_MS) {
       throw new RangeError(
         `The provider credential cache lifetime must be 0 to ${PROVIDER_CREDENTIAL_CACHE_MAX_MS} ms`,
+      );
+    }
+    // Fail at construction (start-up), not at the first bind (R1-F2). Fixed message: no value.
+    if (
+      typeof options.kekReference !== 'string' ||
+      !PROVIDER_CREDENTIAL_REFERENCE.test(options.kekReference)
+    ) {
+      throw new TypeError(
+        'The key-encryption key reference must be a <backend>:<locator> reference',
       );
     }
     this.#secrets = secrets;
