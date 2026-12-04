@@ -18,6 +18,22 @@ export const DB_ROLES = {
 } as const;
 
 /**
+ * NOLOGIN roles that exist only to OWN security-definer functions, so a function reads with
+ * exactly the privileges its owner holds and nothing more. They are not application principals:
+ * no connection logs in as one, no password is ever set, and no role is a member of one
+ * (`db:roles:reconcile` enforces and verifies this; `reconcileRoles` refuses to give one LOGIN).
+ * They are deliberately not in `DB_ROLES`.
+ */
+export const DEFINER_OWNER_ROLES = {
+  /**
+   * SMPP P1 (migration 0071, ADR-017 amendment §2.2): owns `app_smpp_bind_credential(uuid)`, the
+   * dispatch worker's bind lookup. Column SELECT on the two tables it reads, under policies that
+   * admit only live smpp providers' active rows.
+   */
+  SMPP_BIND_LOOKUP_OWNER: 'acc_smpp_credential_owner',
+} as const;
+
+/**
  * Transaction-local session variables carrying tenant context
  * (`TENANCY.md` §§3, 5; `DATABASE.md` §14a).
  *

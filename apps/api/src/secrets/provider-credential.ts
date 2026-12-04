@@ -33,6 +33,7 @@ import { inspect } from 'node:util';
 import {
   PROVIDER_CREDENTIAL_REFERENCE,
   ProviderCredentialSealError,
+  sealProviderCredential,
   unsealProviderCredential,
   withDecodedKeks,
 } from './provider-credential-seal';
@@ -52,6 +53,10 @@ export const PROVIDER_CREDENTIAL_ERROR_CODES = [
   'kek_invalid',
   'not_sealed',
   'unseal_failed',
+  // SMPP P1 (0071): the database store's own refusals.
+  'value_invalid',
+  'version_conflict',
+  'write_refused',
 ] as const;
 export type ProviderCredentialErrorCode = (typeof PROVIDER_CREDENTIAL_ERROR_CODES)[number];
 
@@ -64,6 +69,9 @@ const MESSAGES: Readonly<Record<ProviderCredentialErrorCode, string>> = {
   kek_invalid: 'The provider credential key-encryption key is not valid',
   not_sealed: 'The provider credential is not sealed; plaintext or accpc1 credentials are refused',
   unseal_failed: 'The provider credential could not be opened',
+  value_invalid: 'The provider bind credential must be 1 to 8 printable ASCII characters',
+  version_conflict: 'The provider credential changed concurrently; retry',
+  write_refused: 'The provider credential could not be stored',
 };
 
 /** A redacted failure: a fixed code and message, never the reference or the value (M2-AR-2). */
@@ -151,6 +159,8 @@ function mapSealError(error: unknown): ProviderCredentialError {
         return new ProviderCredentialError('not_sealed');
       case 'reference_invalid':
         return new ProviderCredentialError('invalid_reference');
+      case 'value_invalid':
+        return new ProviderCredentialError('value_invalid');
       default:
         return new ProviderCredentialError('unseal_failed');
     }
@@ -193,6 +203,25 @@ export async function resolveProviderCredential(
     throw new ProviderCredentialError('empty_value');
   }
 
+  const kekTexts = await resolveKekTexts(kekPort, cfg);
+
+  let value: string;
+  try {
+    value = withDecodedKeks(kekTexts, (keks) =>
+      unsealProviderCredential(keks, reference, envelope),
+    );
+  } catch (e) {
+    throw mapSealError(e);
+  }
+  if (value.length === 0) throw new ProviderCredentialError('empty_value');
+  return new ResolvedCredential(CONSTRUCTION, value);
+}
+
+/** Resolves the current KEK, then the previous one when configured (CR-6 rotation). */
+async function resolveKekTexts(
+  kekPort: SecretsPort,
+  cfg: ProviderCredentialKekConfig,
+): Promise<{ readonly text: string }[]> {
   const kekTexts: { readonly text: string }[] = [];
   for (const kekRef of [
     cfg.currentRef,
@@ -205,11 +234,103 @@ export async function resolveProviderCredential(
       throw new ProviderCredentialError('kek_unavailable');
     }
   }
+  return kekTexts;
+}
 
+/** Checks the KEK references of a database-backed store (no credential reference is involved). */
+function checkKekConfig(kekPort: SecretsPort, cfg: ProviderCredentialKekConfig): void {
+  checkReference(kekPort, cfg.currentRef);
+  if (cfg.previousRef !== undefined) {
+    if (cfg.previousRef === cfg.currentRef) throw new ProviderCredentialError('invalid_reference');
+    checkReference(kekPort, cfg.previousRef);
+  }
+}
+
+// --- SMPP P1 (migration 0071): envelopes stored in PostgreSQL ------------------------------------
+
+const LOWER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_STORED_VERSION = 2_147_483_647;
+/** An SMPP v3.4 bind password: 1..8 printable ASCII characters (§4.1.1, a 9-octet C-Octet String). */
+const SMPP_BIND_VALUE = /^[\x20-\x7e]{1,8}$/;
+
+/**
+ * The reference a database-stored envelope is sealed for, and so its AES-GCM AAD binding:
+ * `pg:provider/<providerId>/v<version>` (ADR-017 amendment §2.1.2, P0-REV-01). The provider id
+ * is a lower-case UUID and the version a positive integer, so one row's envelope opens for that
+ * row only. `pg` is an AAD namespace, not a SecretsPort backend: this reference is never resolved.
+ */
+export function storedProviderCredentialReference(providerId: string, version: number): string {
+  if (typeof providerId !== 'string' || !LOWER_UUID.test(providerId)) {
+    throw new ProviderCredentialError('invalid_reference');
+  }
+  if (!Number.isInteger(version) || version < 1 || version > MAX_STORED_VERSION) {
+    throw new ProviderCredentialError('invalid_reference');
+  }
+  return `pg:provider/${providerId}/v${version}`;
+}
+
+/** `value_invalid` unless `value` is 1..8 printable ASCII characters; the message never names it. */
+export function assertSmppBindValue(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !SMPP_BIND_VALUE.test(value)) {
+    throw new ProviderCredentialError('value_invalid');
+  }
+}
+
+/**
+ * Seals a bind value for one stored row under the CURRENT KEK only (a new version is never
+ * sealed under the previous key). Checks the value first: 1..8 printable ASCII characters, or
+ * `value_invalid` — the message names the rule, never the value.
+ */
+export async function sealStoredProviderCredential(
+  kekSecrets: SecretsPort,
+  kekConfig: ProviderCredentialKekConfig,
+  providerId: string,
+  version: number,
+  value: string,
+): Promise<{ readonly kekId: string; readonly envelope: string }> {
+  assertSmppBindValue(value);
+  const reference = storedProviderCredentialReference(providerId, version);
+  const port = kekConfig.kekSecrets ?? kekSecrets;
+  checkKekConfig(port, kekConfig);
+  const [current] = await resolveKekTexts(port, { currentRef: kekConfig.currentRef });
+  try {
+    return withDecodedKeks([current!], ([kek]) => ({
+      kekId: kek!.kid,
+      envelope: sealProviderCredential(kek!, reference, value),
+    }));
+  } catch (e) {
+    throw mapSealError(e);
+  }
+}
+
+/**
+ * Opens an envelope returned by `app_smpp_bind_credential` for `providerId`. The reference is
+ * rebuilt from the provider id the caller asked for and the version the row carries, so an
+ * envelope sealed for another provider or another version fails authentication (`unseal_failed`).
+ * The current and, during KEK rotation, the previous KEK are accepted (CR-6).
+ */
+export async function openStoredProviderCredential(
+  kekSecrets: SecretsPort,
+  kekConfig: ProviderCredentialKekConfig,
+  providerId: string,
+  row: { readonly version: number; readonly kekId: string; readonly envelope: string },
+): Promise<ResolvedCredential> {
+  const reference = storedProviderCredentialReference(providerId, row.version);
+  if (typeof row.envelope !== 'string' || row.envelope.length === 0) {
+    throw new ProviderCredentialError('empty_value');
+  }
+  // The row's kek_id must name the key the envelope says it was sealed under (DBSEC-6); the
+  // database CHECK enforces the same, this refuses a row that did not come from that table.
+  if (row.envelope.split('.')[1] !== row.kekId) {
+    throw new ProviderCredentialError('unseal_failed');
+  }
+  const port = kekConfig.kekSecrets ?? kekSecrets;
+  checkKekConfig(port, kekConfig);
+  const kekTexts = await resolveKekTexts(port, kekConfig);
   let value: string;
   try {
     value = withDecodedKeks(kekTexts, (keks) =>
-      unsealProviderCredential(keks, reference, envelope),
+      unsealProviderCredential(keks, reference, row.envelope),
     );
   } catch (e) {
     throw mapSealError(e);

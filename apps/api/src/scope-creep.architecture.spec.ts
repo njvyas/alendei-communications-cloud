@@ -2360,7 +2360,13 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       'provider_circuit_policy',
       'provider_configuration_revision',
       'provider_cost_rates',
+      // SMPP P1 (0071; CTO authorisation 04-Dec-2026, ADR-017 amendment §2.1): sealed bind
+      // credentials only (fixed-length accpc2 envelopes, no plaintext), read by the worker only
+      // through the definer lookup app_smpp_bind_credential. Pinned with credential-absence.
+      'provider_credentials',
       'provider_health',
+      // SMPP P1 (0071; ADR-013 amendment §2.1): the non-secret SMPP profile of an smpp provider.
+      'provider_smpp_profiles',
       'providers',
       'resellers',
       'role_permissions',

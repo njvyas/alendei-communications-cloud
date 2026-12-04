@@ -461,7 +461,11 @@ describe('Phase 5.0 PR-E — operator simulator trigger (ingress enabled for thi
     it('a wrong key: the ingress answers 401 (reported); nothing changes; the run is audited, the key is not', async () => {
       const p = await ingressProvider(h, world);
       const t = await fresh(p.id);
-      const wrong = `w${p.key.slice(1)}`;
+      // Deterministic: the first character always differs (a fixed `w` equalled the key whenever
+      // the random key itself began with `w`, about 1 run in 64). Same length, same alphabet.
+      const wrong = `${p.key.startsWith('w') ? 'x' : 'w'}${p.key.slice(1)}`;
+      expect(wrong).not.toBe(p.key);
+      expect(wrong).toHaveLength(p.key.length);
       const res = await trigger(
         p.id,
         { attemptId: t.attemptId, scenario: { outcome: 'DELIVERED' } },

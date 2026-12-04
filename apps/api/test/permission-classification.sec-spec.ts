@@ -260,7 +260,8 @@ describe('migration 0026: permission classification and scope eligibility (ADR-0
       );
       expect(rows).toEqual([
         // Phase 7 PR 7-1: + billing.manage, pricing.read, pricing.manage; support + pricing.read.
-        { key: 'alendei_super_admin', n: '42', delegate: true },
+        // SMPP P1 (0071): + providers.credentials.manage (platform-only, inert in P1).
+        { key: 'alendei_super_admin', n: '43', delegate: true },
         { key: 'alendei_support', n: '15', delegate: false },
         { key: 'reseller_admin', n: '18', delegate: false },
       ]);
@@ -747,7 +748,7 @@ describe('migration 0026: permission classification and scope eligibility (ADR-0
     it('passes on the current database', async () => {
       await asOwnerRolledBack(async (c) => {
         await c.query(
-          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage')",
+          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage', 'providers.credentials.manage')",
         );
         await c.query(verification());
       });
@@ -756,7 +757,7 @@ describe('migration 0026: permission classification and scope eligibility (ADR-0
     it('names a permission key it cannot classify', async () => {
       await asOwnerRolledBack(async (c) => {
         await c.query(
-          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage')",
+          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage', 'providers.credentials.manage')",
         );
         await c.query(
           "INSERT INTO permissions (key, domain, action, classification, allowed_scope_types) VALUES ('zz.unknown', 'zz', 'unknown', 'tenancy_administration', '{organization}')",
@@ -772,7 +773,7 @@ describe('migration 0026: permission classification and scope eligibility (ADR-0
     it('names a role already carrying a permission it is ineligible for', async () => {
       await asOwnerRolledBack(async (c) => {
         await c.query(
-          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage')",
+          "DELETE FROM permissions WHERE key IN ('platform.support.read', 'billing.read', 'billing.manage', 'pricing.read', 'pricing.manage', 'campaigns.read', 'campaigns.manage', 'contacts.import', 'contacts.export', 'journeys.read', 'journeys.manage', 'providers.credentials.manage')",
         );
         await c.query('ALTER TABLE role_permissions DISABLE TRIGGER trg_role_permissions_validate');
         await c.query(attach, [platformRole.alendei_support, perm['contacts.read']]);

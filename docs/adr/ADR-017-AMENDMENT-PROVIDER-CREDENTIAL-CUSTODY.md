@@ -18,7 +18,7 @@
 ### 2.1 Storage Split: Ciphertext Envelopes in Plane A, KEK Custody in Plane B (`Resolves §4a.3 #8`)
 1. **`provider_credentials` Table (Plane A — Encrypted Envelopes Only):**
    - Stores `(id, provider_id, version, kek_id, envelope, status, created_by_user_id, created_at, retired_at)` under platform-scope RLS (`app_has_platform_scope()`).
-   - Database `CHECK` enforces strict `accpc2` grammar (`^accpc2\.[a-z0-9][a-z0-9_-]{0,31}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{344}\.[A-Za-z0-9_-]{22}$`) — fixed 344-character ciphertext hides secret length (1..256 bytes); plaintext and legacy `accpc1.*` envelopes are rejected at schema, service, and seal layers.
+   - Database `CHECK` enforces strict `accpc2` grammar (`^accpc2\.[a-z0-9][a-z0-9_-]{0,31}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{344}\.[A-Za-z0-9_-]{22}$`; in migration 0071 the `{344}` is written `{172}[A-Za-z0-9_-]{172}`, an equivalent form, because PostgreSQL caps a regex repetition count at 255) — fixed 344-character ciphertext hides secret length (1..256 bytes); plaintext and legacy `accpc1.*` envelopes are rejected at schema, service, and seal layers.
    - At most one `active` row per `provider_id` (`UNIQUE (provider_id) WHERE status = 'active'`).
 2. **AAD Cryptographic Binding (`Prevents Swap/Rollback`), corrected by P0-REV-01:**
    - A database-persisted SMPP credential is sealed for the credential reference
@@ -44,7 +44,7 @@
      - `acc_dispatch` has **no table privilege** on `provider_credentials`.
      - It reads an envelope only through one function, `app_smpp_bind_credential(p_provider_id uuid) RETURNS TABLE (version int, kek_id text, envelope text)`:
        - `SECURITY DEFINER`, owned by a dedicated `NOLOGIN` owner role that holds `SELECT` on `provider_credentials` and `providers` only;
-       - `SET search_path = pg_catalog, public` (no caller-controlled resolution), with every object schema-qualified;
+       - `SET search_path = pg_catalog, pg_temp` (no caller-controlled resolution; corrected in P1 from the draft's `pg_catalog, public`, see §2.5), with every object schema-qualified;
        - `REVOKE ALL ON FUNCTION … FROM PUBLIC`; `GRANT EXECUTE … TO acc_dispatch` only. `acc_app` and every other role is refused.
      - It returns at most one row, and only when all of the following hold. Otherwise it returns no row, without saying which condition failed:
        - `providers.adapter_key = 'smpp'`;
@@ -79,10 +79,75 @@
 3. **Revocation / Soft-Delete:** `DELETE /providers/:id` marks active `provider_credentials` as `status = 'revoked'`, invalidates caches, and terminates active `SmppSession` via `unbind` + socket close.
 4. **Neutral Health Classification (`CR-8`):** Bind credential rejections (`AUTH_ERROR`) remain `neutral` in provider health & circuit breaker calculations so a single misconfigured credential cannot corrupt shared infrastructure metrics cleanly.
 
+### 2.5 P1 Implementation Record (migration `0071_smpp_p1_provider_credential_storage.sql`, 04 December 2026)
+
+Implemented on `feat/smpp-p1-credential-storage` from baseline `44ed9a2f2f1603917408e907b29533f334eefaa8`. Not merged, not deployed. No route, worker, session or provider uses the store; dispatch and outbound messaging are unchanged.
+
+1. **Schema.**
+   - `providers.deleted_at` (soft deletion): write-once (`providers_deleted_write_once`), a deleted provider must be `disabled` (`providers_deleted_is_disabled`), only a `providers.manage` holder (or the owner session) may set it (the trigger refuses a `providers.test_send`-only writer, which passes the observation UPDATE policy), and the `(channel_id, name)` uniqueness now applies to live providers only.
+   - Soft deletion, or a change of `adapter_key` away from `smpp`, revokes the provider's active credential in the same statement (`trg_providers_revoke_credentials`, DBSEC-7). Retired rows keep their status and retirement time.
+   - `provider_smpp_profiles`: one non-secret JSON profile per provider (≤ 16 KiB). A `CHECK` refuses top-level keys `password`, `passwd`, `secret`, `bindPassword`, `credentialRef`, `credential`. The revision must advance by exactly 1.
+   - `provider_credentials`: as §2.1. In addition:
+     - the envelope's `kid` must equal `kek_id`;
+     - `status IN ('active', 'retired', 'revoked')`, with `retired_at` set exactly when not active;
+     - a row is created `active`, with a version above every earlier version of the provider;
+     - only `status` and `retired_at` may change, forward only (`active → retired → revoked`, `active → revoked`).
+   - A credential or profile row attaches only to a non-deleted `smpp` provider (`provider_smpp_child_live_smpp`). Any write to either table bumps `provider_configuration_revision`.
+2. **Grants (least privilege).**
+   - `acc_app`, on `provider_credentials`:
+     - SELECT on every column except `envelope`, so `acc_app` can write an envelope but never read one back, even with `RETURNING`;
+     - INSERT on `(provider_id, version, kek_id, envelope, created_by_user_id)`;
+     - UPDATE on `(status, retired_at)`;
+     - no DELETE.
+   - `acc_app`, on `provider_smpp_profiles`: SELECT, INSERT and UPDATE.
+   - RLS for `acc_app`:
+     - reads require `app_has_platform_scope()`;
+     - credential writes require `providers.credentials.manage`;
+     - profile writes require `providers.manage`.
+   - `acc_dispatch`, `acc_auth`, `acc_relay`, `acc_delivery`, `acc_campaign`, `acc_journey` and `PUBLIC` hold no privilege on either table. Access for `acc_dispatch` to `provider_smpp_profiles` is deferred to P2.
+3. **Lookup function and owner.**
+   - The owner of `app_smpp_bind_credential(uuid)` is `acc_smpp_credential_owner`. The role has these attributes: `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, and no membership. It holds:
+     - USAGE on schema `public`;
+     - column SELECT on `providers (id, adapter_key, status, deleted_at)`;
+     - column SELECT on `provider_credentials (provider_id, version, kek_id, envelope, status)`.
+   - Its own RLS policies admit only live smpp providers and `active` credential rows. The credential policy checks the provider itself, through `EXISTS` on `public.providers`, so it holds even for a query without the join (DBSEC-1). The function's `WHERE` clause is therefore not the only barrier.
+   - The function is `LANGUAGE sql STABLE STRICT SECURITY DEFINER`, with `SET search_path = pg_catalog, pg_temp`. Every relation and type is schema-qualified, and the function has `LIMIT 1`. EXECUTE is held by `acc_dispatch` only.
+   - **Deviation from §2.2 draft text:** the draft listed `public` in the search_path. It is replaced with `pg_temp`, placed last, so that no unqualified name can resolve to an object a caller creates. Integration tests plant same-named `pg_temp` tables to check this.
+   - The role is kept out of `DB_ROLES`, because it is not an application principal.
+   - `db:roles:reconcile` enforces its attributes (`reconcileDefinerOwnerRoles`) and refuses if the role is missing or a member of any role.
+4. **Permission.** `providers.credentials.manage` is seeded `platform_catalogue`, platform scope only, and granted to `alendei_super_admin` only. It is inert in P1 (`INERT_PERMISSION_KEYS`): no route checks it, so the API permission surface and OpenAPI are unchanged.
+5. **Code.**
+   - `apps/api/src/secrets/provider-credential.ts` adds:
+     - `storedProviderCredentialReference` (lower-case UUID, version 1..2³¹−1);
+     - `sealStoredProviderCredential` (value `^[\x20-\x7e]{1,8}$`, current KEK only);
+     - `openStoredProviderCredential` (current and previous KEK; the reference is rebuilt from the provider asked for and the row's version).
+   - `apps/api/src/secrets/provider-credential-store.ts` (`ProviderCredentialStore`) is the only code naming `provider_credentials`. It returns masked status only, and maps every database failure to a fixed `version_conflict` or `write_refused` without passing the driver error on. It is not registered with Nest.
+   - `packages/contracts/src/provider-smpp.ts` holds DTO shapes only.
+6. **Guards.** `credential-absence.architecture.spec.ts` admits exactly the files above. It pins the migration's table set, columns, `CHECK`s, grants and revokes, the function's `SECURITY DEFINER` and search_path, and the single `GRANT EXECUTE`. No guard rule was relaxed elsewhere.
+7. **Operational notes.**
+   - The migration creates a cluster-wide role, resets its attributes if it already existed, and transfers function ownership.
+     - **The migration and `db:roles:reconcile` must run as a superuser (DBSEC-3).** On PostgreSQL 16 and later, a non-superuser with `CREATEROLE` that creates a role receives an `ADMIN` membership in it, and `ALTER FUNCTION … OWNER TO` needs membership in the new owner. Either membership makes `reconcileDefinerOwnerRoles` refuse, by design (fail closed). On a managed service without a superuser runner, this must be resolved before P2 is deployed.
+     - `db:roles:reconcile` must run after `db:migrate` has applied 0071. Before that, it refuses because the role is missing.
+   - `ProviderCredentialStore.rotate` runs under a savepoint (`acc_provider_credential_rotate`). A failed insert rolls back the retire, so a provider is never left without its active version by a failed rotation. A caller outside a transaction block is refused, because the savepoint cannot be taken there (DBSEC-2).
+   - KEK re-wrap is a new credential version (rows are immutable apart from status). The `provider-credentials:rewrap-kek` job (§2.4.2) is not implemented in P1.
+
+8. **Independent review, round 1 (Antigravity, Gemini 4 Hydrogen (High), 04 December 2026): APPROVE WITH CONDITIONS.** No Critical or High findings. Evidence is in `~/acc-evidence/2026-12-04-smpp-p1/antigravity-review/round-1/`. Dispositions:
+
+   | ID | Severity | Disposition |
+   |---|---|---|
+   | DBSEC-1 | Medium | Fixed: the owner's credential policy checks a live smpp provider itself. Tested by behaviour, as the owner, without the join. |
+   | DBSEC-2 | Medium | Fixed: `rotate` runs under a savepoint and refuses a caller outside a transaction. A test shows the earlier version survives a failed insert (forced by an actor id that names no user). A concurrent-rotation test checks one winner, `version_conflict` for the other, and one active row. |
+   | DBSEC-3 | Medium | Partly fixed: the migration resets the role's attributes when the role already exists. The superuser runner requirement is documented above. The managed-PostgreSQL execution model stays open as a pre-P2 deployment condition. |
+   | DBSEC-4 | Low | Fixed: `REVOKE ALL ON provider_smpp_profiles FROM PUBLIC`. Tested: no grantee other than `acc_app`, and no `PUBLIC` ACL on either table. |
+   | DBSEC-5 | Low | Fixed: `retired_at` is immutable once set, including across `retired → revoked`. A profile must start at revision 1. **Accepted residual:** there is no parent-row lock on credential insert. The version-uniqueness and one-active indexes, and the row lock taken by the retire, decide concurrent writers; the concurrency test covers this. |
+   | DBSEC-6 | Low | Fixed: every store method checks the provider id (a lower-case UUID) before any SQL. The bind value is checked before any SQL. `openStoredProviderCredential` refuses a row whose `kekId` is not the envelope's `kid`. |
+   | DBSEC-7 | Info | Fixed in P1 (no longer deferred to P3): the `AFTER UPDATE` trigger `trg_providers_revoke_credentials` revokes the active credential in the same statement when a provider is soft-deleted or leaves the `smpp` adapter. It is `SECURITY DEFINER`, so revocation does not depend on the writer holding `providers.credentials.manage`. Tests cover a rollback that keeps the credential, a deleter with `providers.manage` only, and the adapter change; disabling or renaming alone revokes nothing. Additional fix found during this work: soft deletion now requires `providers.manage`. Before this, a `providers.test_send` holder could set `deleted_at`, because it passes the 0022 observation UPDATE policy and the 0022/0036 state guard did not cover `deleted_at`. Combined with this trigger, that would have let the holder revoke the credential. (`acc_dispatch` has no UPDATE on `deleted_at`. Holders of platform scope only match no UPDATE policy.) |
+   | DBSEC-8 | Medium | Fixed: added negative tests (DB and API integration, and unit). Several cases it listed were already covered: no `DELETE`, no envelope `UPDATE`, `acc_dispatch` without privilege, and the four `reconcileDefinerOwnerRoles` unit tests in `role-reconcile.spec.ts`, which were outside the review package. |
+
 ---
 
 ## 3. Items Explicitly Deferred Beyond P0
 
-- Database migrations `0071+` (`P1`).
+- Database migrations `0071+` (`P1`) — **delivered in P1 as migration 0071, see §2.5.**
 - Implementing managed KMS/Vault `SecretsPort` adapters (`P2` production blocker).
 - Updating `credential-absence.architecture.spec.ts` allowlists (`P1/P2`, reviewed alongside implementation PRs).

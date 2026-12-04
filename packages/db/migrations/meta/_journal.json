@@ -498,6 +498,13 @@
       "when": 1795564800000,
       "tag": "0070_phase8b3b_campaign_scheduled_start",
       "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1795651200000,
+      "tag": "0071_smpp_p1_provider_credential_storage",
+      "breakpoints": true
     }
   ]
 }

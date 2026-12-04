@@ -820,6 +820,8 @@ describe('Gate D.3 remediation — the administrable circuit policy', () => {
         // Phase 5.0 (0044): the ingress-key resolver (design spec Rev 2 §C.1(5), §E.2);
         // EXECUTE for acc_delivery only (pinned in phase5_0-delivery-schema).
         'app_webhook_provider_resolve',
+        // SMPP P1 (0071, DBSEC-7): trigger-only; revokes a deleted or non-smpp provider's credential.
+        'fn_providers_revoke_credentials',
       ]);
     });
   });

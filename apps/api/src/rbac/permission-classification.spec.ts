@@ -103,6 +103,7 @@ const PHASE_7_KEYS: Readonly<Record<string, { cls: string; scopes: readonly Scop
 
 const DELEGATE = 'platform.roles.delegate_tenant';
 const SUPPORT_READ = 'platform.support.read';
+const SMPP_CREDENTIALS_MANAGE = 'providers.credentials.manage' as const;
 const sorted = (xs: readonly string[]) => [...xs].sort();
 const roleDefinition = (key: string) =>
   [...PLATFORM_ROLE_DEFINITIONS, ...TENANT_ROLE_DEFINITIONS].find((r) => r.key === key)!;
@@ -122,8 +123,8 @@ describe('permission classification (ADR-015 R-5)', () => {
     }
   });
 
-  it('has exactly the 37 pre-ADR-015 keys, delegate_tenant, platform.support.read, the eight ADR-014 §6 keys, the four Phase 7 keys, the two Phase 8B keys, the two Phase 8A-2 keys and the two Phase 8C keys', () => {
-    expect(ALL_PERMISSION_KEYS).toHaveLength(57);
+  it('has exactly the 37 pre-ADR-015 keys, delegate_tenant, platform.support.read, the eight ADR-014 §6 keys, the four Phase 7 keys, the two Phase 8B keys, the two Phase 8A-2 keys, the two Phase 8C keys and the SMPP P1 credential key', () => {
+    expect(ALL_PERMISSION_KEYS).toHaveLength(58);
     expect(sorted(ALL_PERMISSION_KEYS)).toEqual(
       sorted([
         ...PRE_ADR_015_KEYS,
@@ -137,8 +138,19 @@ describe('permission classification (ADR-015 R-5)', () => {
         'contacts.export',
         'journeys.read',
         'journeys.manage',
+        // SMPP P1 (0071; ADR-017 amendment §2.3): catalogue class, platform scope only, inert.
+        SMPP_CREDENTIALS_MANAGE,
       ]),
     );
+  });
+
+  it('SMPP P1: providers.credentials.manage is a platform-only catalogue key, inert until P3', () => {
+    expect(PERMISSION_CLASS[SMPP_CREDENTIALS_MANAGE]).toBe('platform_catalogue');
+    expect([...PERMISSION_ALLOWED_SCOPES[SMPP_CREDENTIALS_MANAGE]]).toEqual(['platform']);
+    for (const scope of ['reseller', 'organization', 'workspace', 'team'] as const) {
+      expect([scope, permissionAllowedAt(SMPP_CREDENTIALS_MANAGE, scope)]).toEqual([scope, false]);
+    }
+    expect(API_SURFACE_PERMISSION_KEYS).not.toContain(SMPP_CREDENTIALS_MANAGE);
   });
 
   it('classifies and scopes the four Phase 7 keys as approved (DP-1)', () => {
@@ -224,7 +236,7 @@ describe('permission classification (ADR-015 R-5)', () => {
 });
 
 describe('role definitions under R-5 and R-6', () => {
-  it('alendei_super_admin holds the whole catalogue minus tenant content — 42 keys, delegate_tenant included', () => {
+  it('alendei_super_admin holds the whole catalogue minus tenant content — 43 keys, delegate_tenant and the SMPP P1 credential key included', () => {
     const superAdmin = roleDefinition(PLATFORM_ROLE_KEYS.ALENDEI_SUPER_ADMIN);
     expect(sorted(superAdmin.permissions)).toEqual(
       sorted(
@@ -239,7 +251,8 @@ describe('role definitions under R-5 and R-6', () => {
         ),
       ),
     );
-    expect(superAdmin.permissions).toHaveLength(42);
+    expect(superAdmin.permissions).toHaveLength(43);
+    expect(superAdmin.permissions).toContain(SMPP_CREDENTIALS_MANAGE);
     expect(superAdmin.permissions).toEqual(
       expect.arrayContaining(['billing.manage', 'pricing.read', 'pricing.manage']),
     );
@@ -331,10 +344,10 @@ describe('role definitions under R-5 and R-6', () => {
     expect(Object.isFrozen(DELEGABLE_TENANT_SYSTEM_ROLES)).toBe(true);
   });
 
-  it('the API surface is the catalogue minus the four inert Phase 7 keys (53 keys)', () => {
+  it('the API surface is the catalogue minus the four inert Phase 7 keys and the inert SMPP P1 key (53 keys)', () => {
     expect(
       sorted(ALL_PERMISSION_KEYS.filter((k) => !API_SURFACE_PERMISSION_KEYS.includes(k))),
-    ).toEqual(sorted(Object.keys(PHASE_7_KEYS)));
+    ).toEqual(sorted([...Object.keys(PHASE_7_KEYS), SMPP_CREDENTIALS_MANAGE]));
     expect(API_SURFACE_PERMISSION_KEYS).toContain(DELEGATE);
     expect(API_SURFACE_PERMISSION_KEYS).toHaveLength(53);
   });
