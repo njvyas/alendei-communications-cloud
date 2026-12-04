@@ -1,4 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createDecipheriv, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { EnvSecretsAdapter } from './env-secrets.adapter';
 import {
@@ -6,6 +8,7 @@ import {
   deriveKekId,
   PROVIDER_CREDENTIAL_MAX_BYTES,
   PROVIDER_CREDENTIAL_PADDED_FRAME_BYTES,
+  PROVIDER_CREDENTIAL_REFERENCE,
   ProviderCredentialSealError,
   sealProviderCredential,
   unsealProviderCredential,
@@ -245,5 +248,93 @@ describe('R-1 keeps the global secrets policy unchanged', () => {
     process.env[VAR] = envelope;
     const resolved = await new EnvSecretsAdapter().resolve(`env:${VAR}`);
     expect(unsealProviderCredential(kekBytes, `env:${VAR}`, resolved)).toBe(value);
+  });
+});
+
+/**
+ * P0-REV-01: the database credential reference and AAD documented in the ADR-017 amendment
+ * (§2.1.2) are the ones the implementation accepts and builds.
+ */
+describe('P0-REV-01: database credential AAD `pg:provider/<providerId>/v<version>`', () => {
+  const ADR = join(
+    __dirname,
+    '..',
+    '..',
+    '..',
+    '..',
+    'docs/adr/ADR-017-AMENDMENT-PROVIDER-CREDENTIAL-CUSTODY.md',
+  );
+  const kek = { kid: 'k2026-12', key: randomBytes(32) };
+  const providerId = '0193f2a0-7c1e-7000-8000-0000000000e1';
+  const dbRef = (id: string, version: number) => `pg:provider/${id}/v${version}`;
+  const secret = randomBytes(4).toString('hex');
+
+  it('the ADR documents exactly the implemented reference and AAD, and not the old form as current', () => {
+    const adr = readFileSync(ADR, 'utf8');
+    expect(adr).toContain('pg:provider/<providerId>/v<version>');
+    expect(adr).toContain('accpc2\\n<kid>\\npg:provider/<providerId>/v<version>');
+    expect(adr).toContain(PROVIDER_CREDENTIAL_REFERENCE.source);
+    // The earlier colon form appears only where the ADR explains why it was replaced.
+    expect(adr.match(/pg:provider:<providerId>:v<version>/g)).toHaveLength(1);
+    expect(adr).toContain('**Why not `pg:provider:<providerId>:v<version>`**');
+  });
+
+  it('the current reference validator accepts the slash form and refuses the colon form', () => {
+    expect(PROVIDER_CREDENTIAL_REFERENCE.test(dbRef(providerId, 1))).toBe(true);
+    expect(PROVIDER_CREDENTIAL_REFERENCE.test(dbRef(providerId, 4294967295))).toBe(true);
+    const colon = `pg:provider:${providerId}:v1`;
+    expect(PROVIDER_CREDENTIAL_REFERENCE.test(colon)).toBe(false);
+    expect(() => sealProviderCredential(kek, colon, secret)).toThrow(
+      expect.objectContaining({ code: 'reference_invalid' }),
+    );
+  });
+
+  it('the AAD is exactly accpc2 LF <kid> LF pg:provider/<providerId>/v<version>: an independent decipher opens the envelope', () => {
+    const ref = dbRef(providerId, 3);
+    const envelope = sealProviderCredential(kek, ref, secret);
+    const [prefix, kid, iv, ciphertext, tag] = envelope.split('.') as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    expect([prefix, kid]).toEqual(['accpc2', kek.kid]);
+    const open = (aad: string) => {
+      const decipher = createDecipheriv('aes-256-gcm', kek.key, Buffer.from(iv, 'base64url'), {
+        authTagLength: 16,
+      });
+      decipher.setAAD(Buffer.from(aad, 'utf8'));
+      decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+      const frame = Buffer.concat([
+        decipher.update(Buffer.from(ciphertext, 'base64url')),
+        decipher.final(),
+      ]);
+      return frame.subarray(2, 2 + frame.readUInt16BE(0)).toString('utf8');
+    };
+    expect(open(`accpc2\n${kek.kid}\npg:provider/${providerId}/v3`)).toBe(secret);
+    // Any other byte sequence fails authentication, the colon form included.
+    for (const aad of [
+      `accpc2\n${kek.kid}\npg:provider:${providerId}:v3`,
+      `accpc2\n${kek.kid}\npg:provider/${providerId}/v03`,
+      `accpc2\n${kek.kid}\r\npg:provider/${providerId}/v3`,
+      `accpc2\n${kek.kid}\npg:provider/${providerId.toUpperCase()}/v3`,
+    ]) {
+      expect(() => open(aad)).toThrow();
+    }
+  });
+
+  it('an envelope opens only for its own provider and version (no swap, no rollback)', () => {
+    const envelope = sealProviderCredential(kek, dbRef(providerId, 2), secret);
+    expect(unsealProviderCredential(kek, dbRef(providerId, 2), envelope)).toBe(secret);
+    for (const ref of [
+      dbRef('0193f2a0-7c1e-7000-8000-0000000000e2', 2),
+      dbRef(providerId, 1),
+      dbRef(providerId, 3),
+    ]) {
+      expect(() => unsealProviderCredential(kek, ref, envelope)).toThrow(
+        expect.objectContaining({ code: 'unseal_failed' }),
+      );
+    }
   });
 });

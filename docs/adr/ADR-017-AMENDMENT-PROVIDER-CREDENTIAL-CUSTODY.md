@@ -20,20 +20,46 @@
    - Stores `(id, provider_id, version, kek_id, envelope, status, created_by_user_id, created_at, retired_at)` under platform-scope RLS (`app_has_platform_scope()`).
    - Database `CHECK` enforces strict `accpc2` grammar (`^accpc2\.[a-z0-9][a-z0-9_-]{0,31}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{344}\.[A-Za-z0-9_-]{22}$`) — fixed 344-character ciphertext hides secret length (1..256 bytes); plaintext and legacy `accpc1.*` envelopes are rejected at schema, service, and seal layers.
    - At most one `active` row per `provider_id` (`UNIQUE (provider_id) WHERE status = 'active'`).
-2. **AAD Cryptographic Binding (`Prevents Swap/Rollback`):**
-   - Database-persisted SMPP credentials bind AES-256-GCM AAD to:
+2. **AAD Cryptographic Binding (`Prevents Swap/Rollback`), corrected by P0-REV-01:**
+   - A database-persisted SMPP credential is sealed for the credential reference
      ```text
-     accpc2\n<kid>\npg:provider:<providerId>:v<version>
+     pg:provider/<providerId>/v<version>
      ```
-   - Unsealing requires exact `(kid, providerId, version)` match, preventing DB ciphertext copying across providers or replay of retired credential versions into active slots.
+     where `<providerId>` is the provider's lower-case UUID and `<version>` the decimal `provider_credentials.version` (no leading zeros). The AES-256-GCM AAD is exactly what `sealProviderCredential` / `unsealProviderCredential` build for that reference (`apps/api/src/secrets/provider-credential-seal.ts`, `aad()`), UTF-8 encoded, with `\n` a single LF byte:
+     ```text
+     accpc2\n<kid>\npg:provider/<providerId>/v<version>
+     ```
+   - **Why not `pg:provider:<providerId>:v<version>`** (the earlier draft): every reference must match `PROVIDER_CREDENTIAL_REFERENCE` = `^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9_./-]{1,200}$`, whose locator alphabet has no `:`. The earlier form is refused by both seal and unseal (`reference_invalid`); the `/`-separated form is accepted. Both facts are pinned by `provider-credential-seal.spec.ts` (P0-REV-01), which also opens an envelope with an independently built decipher using the AAD string above, proving this document and the implementation agree.
+   - `pg` is an AAD namespace, **not a `SecretsPort` backend**: a database envelope is read by the P1 repository and opened with `unsealProviderCredential` directly; it is never passed to `SecretsPort.resolve` or `resolveProviderCredential`, whose backend check would refuse it.
+   - Unsealing requires an exact `(kid, providerId, version)` match, so an envelope copied to another provider's row, or a retired version replayed into the active slot, fails authentication (`unseal_failed`).
 3. **Key Custody on Plane B (`Mandatory Separation`):**
    - KEKs never enter PostgreSQL, `release.env`, `app.module` configs, or API responses.
    - **Production Requirement:** KEK material MUST be served by an implemented managed `SecretsPort` (`aws` KMS / `vault` Transit / `gcp` / `azure` adapter). `SECRETS_BACKEND=env` and `PROVIDER_CREDENTIAL_KEK_FILE` remain rejected when `APP_ENV=production`.
-   - **Non-Production / Isolated Host Pilot:** `EnvFileSecretsAdapter` enforces `lstatSync` regular non-symlink file checks and `(mode & 0o077) === 0` (`mode 600`) on POSIX hosts (implemented in P0, `SMPP-INT-03`), plus `RLIMIT_CORE=0` / inspector disabled.
+   - **Non-Production / Isolated Host Pilot:** `EnvFileSecretsAdapter` reads the KEK file through a single descriptor (corrected by P0-REV-04; replaces the P0 `lstatSync` then `readFileSync(path)` sequence, which could be raced): `openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`; `fstatSync(fd)` on the opened descriptor must show a regular file, exactly one hard link, `(mode & 0o077) === 0` (`mode 600` or stricter) and at most 64 KiB; the bytes are read with `readSync(fd)` from that descriptor only, and the buffer is zeroed after parsing. The parser fails closed: any line that is not blank, a `#` comment or `NAME=value` (with optional matching quotes) refuses the whole file, as does a repeated name; error messages name the line number, never its content. Platform limits are recorded in `docs/PROVIDER_CREDENTIAL_SEALING.md` §3. Plus `RLIMIT_CORE=0` / inspector disabled.
 
 ### 2.2 Database Principal Isolation (`M2-AR-1`)
 - **`acc_app`:** Permitted to insert/rotate/revoke `provider_credentials` rows exclusively inside `SecretsModule` / authorized platform service calls (`app_has_platform_scope()`), returning **only non-secret masked status** (`{ configured, version, kekId, updatedAt }`) to controllers and UI (`CR-3`, `CR-7`).
-- **`acc_dispatch`:** Read-only lookup of active `provider_credentials` restricted strictly to providers with `status IN ('active', 'draining')` (and wrapped in claim/session-scoped DB view/function per `M2-AR-1` when binding worker sessions).
+- **`acc_dispatch`, corrected by P0-REV-02.** Two separate paths, which must not be merged:
+  1. **Worker credential lookup (session start-up, rebind and reconciliation only).**
+     - `acc_dispatch` has **no table privilege** on `provider_credentials`.
+     - It reads an envelope only through one function, `app_smpp_bind_credential(p_provider_id uuid) RETURNS TABLE (version int, kek_id text, envelope text)`:
+       - `SECURITY DEFINER`, owned by a dedicated `NOLOGIN` owner role that holds `SELECT` on `provider_credentials` and `providers` only;
+       - `SET search_path = pg_catalog, public` (no caller-controlled resolution), with every object schema-qualified;
+       - `REVOKE ALL ON FUNCTION … FROM PUBLIC`; `GRANT EXECUTE … TO acc_dispatch` only. `acc_app` and every other role is refused.
+     - It returns at most one row, and only when all of the following hold. Otherwise it returns no row, without saying which condition failed:
+       - `providers.adapter_key = 'smpp'`;
+       - `providers.status IN ('active', 'draining')`;
+       - `providers.deleted_at IS NULL`;
+       - the credential row has `status = 'active'`.
+     - Disabled, soft-deleted, non-SMPP and revoked providers are therefore unreadable to the worker.
+     - It is called only by the session registry (P2), when a session starts, rebinds after a refused bind or a credential-rotation notice, or during the 30-second reconciliation. It is never called per message.
+     - The envelope is opened in process with the Plane B KEK. The returned row carries no plaintext; the function and its callers never log the envelope.
+  2. **Per-message claim fencing (unchanged, ADR-014).**
+     - Submitting a message is authorised only by the dispatch claim (claim token and epoch fencing) and the circuit admission (ADR-015 R-13), on the message path.
+     - **Separation:** holding or reading a bind credential grants no submission authority, and a valid claim grants no credential access.
+       - The claim functions do not touch `provider_credentials`, and `app_smpp_bind_credential` takes no claim or message argument and changes no message state.
+       - A compromised claim therefore cannot extract a credential, and a credential read cannot settle, claim or send a message.
+     - The ADR-014 threat-model re-review covers this function before P2 ships.
 - **`acc_auth`, `acc_relay`, `acc_delivery`, `acc_campaign`, `acc_journey`:** Zero table grants (`REVOKE ALL`).
 
 ### 2.3 Ownership, RBAC & Optional Two-Person Separation (`Resolves §4a.3 #1–#4`, `M2-AR-3`)

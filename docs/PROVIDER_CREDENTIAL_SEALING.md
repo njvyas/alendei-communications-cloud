@@ -40,6 +40,18 @@ If both the sealed envelope (`env:SMPP_BIND_PASSWORD`) and the active KEK (`env:
 - **Target production/staged deployment:** Envelopes reside in Plane A (`secrets`: DB reference -> KMS/Vault secret manager or config store), while `PROVIDER_CREDENTIAL_KEK_REF` (and `PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF`) reside in Plane B (`kekSecrets`: KMS/HSM unwrap, Vault Transit, or separate root-only tmpfs secret mount). Compromise of Plane A alone reveals only fixed-length `accpc2` ciphertexts.
 - **Temporary QA pilot posture (`SECRETS_BACKEND=env`):** Set `PROVIDER_CREDENTIAL_KEK_FILE` to a separate root-owned `mode 600` file mounted independently from `release.env` so `SmppRuntimeModule` loads an isolated `kekSecrets` port rather than reading KEKs from `process.env`, forbid `docker compose config` in shared outputs, disable core dumps, and rotate/purge post-pilot.
 
+### KEK File Reading and Platform Limits (P0-REV-04)
+
+`EnvFileSecretsAdapter` opens `PROVIDER_CREDENTIAL_KEK_FILE` once and does every check on the opened descriptor, so the file that is validated is the file that is read. Known limits:
+
+| Platform | Behaviour | Limitation |
+|---|---|---|
+| Linux, macOS, BSD | `O_NOFOLLOW` makes `open` fail when the final path component is a symlink (`ELOOP`; FreeBSD reports `EMLINK`); both are refused as "not a regular non-symlink file". | `O_NOFOLLOW` covers the **final component only**. A symlinked or writable parent directory is not detected: every directory on the path must be root-owned and not writable by the service user. |
+| All POSIX | `O_NONBLOCK` keeps a FIFO or device from blocking the open; `fstat` then refuses any non-regular file. `nlink !== 1` is refused, so a hard link to another file cannot stand in for the KEK file. | Ownership (`uid`) is **not** checked; a `mode 600` file owned by another account the service can read is accepted. An owner check is a possible follow-up, not part of P0. |
+| Windows | Node exposes no `O_NOFOLLOW`; the adapter falls back to an `lstat` pre-check before `open` (`KEK_FILE_NOFOLLOW_SUPPORTED === false`). | The fallback is racy (check then open), and POSIX mode bits are meaningless, so the permission check is skipped. Windows is not a supported host for SMPP pilots. |
+
+The parser fails closed: a line that is not blank, a `#` comment or `NAME=value` refuses the whole file, as do unterminated or embedded quotes and a repeated name. Messages carry the line number only, never content.
+
 ### Zero-Downtime Rotation (`current` + `previous` KEK + Cache Invalidation)
 1. Provision the new KEK under a distinct `<kid>` (e.g. `k2026-12:<hex>`), move the outgoing KEK to `previousKekReference`, and deploy/signal `invalidateAll()`.
 2. Envelopes sealed under either `currentKek` or `previousKek` open transparently by matching `accpc2.<kid>.*`.

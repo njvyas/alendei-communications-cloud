@@ -1,4 +1,15 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 
 import { PROVIDER_ADAPTER_KEYS } from '@acc/contracts';
@@ -2236,12 +2247,14 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       .filter((n) => statSync(join(dir, n)).isDirectory())
       .sort();
     expect(subdirs).toEqual(['conformance', 'http-receipt', 'smpp']);
-    // SMPP-INT-01: conformance kit is test code only (`*.spec.ts` exclusively, no socket/app code).
-    const conformanceEntries = readdirSync(join(dir, 'conformance')).filter((n) =>
-      n.endsWith('.ts'),
+    // SMPP-INT-01 / P0-REV-05: the conformance kit is test code only. The whole directory is
+    // walked recursively: only `*.spec.ts` files directly inside it; no subdirectory, symlink or
+    // other file of any extension (see `conformanceDirectoryViolations` and its regression tests).
+    const conformance = join(dir, 'conformance');
+    expect(readdirSync(conformance).filter((n) => n.endsWith('.spec.ts')).length).toBeGreaterThan(
+      0,
     );
-    expect(conformanceEntries.length).toBeGreaterThan(0);
-    expect(conformanceEntries.every((n) => n.endsWith('.spec.ts'))).toBe(true);
+    expect(conformanceDirectoryViolations(conformance)).toEqual([]);
 
     const everything = (d: string): string[] =>
       readdirSync(d).flatMap((name) => {
@@ -2450,5 +2463,101 @@ describe('Gate D — Phase 2 introduces no out-of-scope capability (no scope cre
       'uuidv7',
     ]);
     expect(declared('packages/contracts')).toEqual(['typescript']);
+  });
+});
+
+/**
+ * P0-REV-05: every entry under the conformance directory, walked recursively without following
+ * symlinks, that is not a regular `*.spec.ts` file directly inside it. Subdirectories (and
+ * anything within them), symlinks and every other file are violations, reported as paths
+ * relative to the directory.
+ */
+function conformanceDirectoryViolations(root: string): string[] {
+  const violations: string[] = [];
+  const walk = (d: string, depth: number): void => {
+    for (const name of readdirSync(d).sort()) {
+      const path = join(d, name);
+      const rel = relative(root, path);
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) {
+        violations.push(`${rel} (symlink)`);
+      } else if (stat.isDirectory()) {
+        violations.push(`${rel}/ (subdirectory)`);
+        walk(path, depth + 1);
+      } else if (!stat.isFile()) {
+        violations.push(`${rel} (not a regular file)`);
+      } else if (depth > 0 || !/^[A-Za-z0-9][A-Za-z0-9._-]*\.spec\.ts$/.test(name)) {
+        violations.push(rel);
+      }
+    }
+  };
+  walk(root, 0);
+  return violations;
+}
+
+describe('P0-REV-05: the conformance-directory guard is recursive', () => {
+  const made: string[] = [];
+  const fixture = (files: Record<string, string>, links: Record<string, string> = {}) => {
+    const root = mkdtempSync(join(tmpdir(), 'acc-conformance-guard-'));
+    made.push(root);
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(join(root, rel, '..'), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    }
+    for (const [rel, target] of Object.entries(links)) symlinkSync(target, join(root, rel));
+    return root;
+  };
+  afterAll(() => {
+    for (const root of made) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('accepts a flat directory of *.spec.ts files', () => {
+    expect(
+      conformanceDirectoryViolations(fixture({ 'a.spec.ts': '', 'b.conformance.spec.ts': '' })),
+    ).toEqual([]);
+  });
+
+  it('rejects source files of any kind at the top level', () => {
+    const root = fixture({
+      'ok.spec.ts': '',
+      'helper.ts': '',
+      'runner.js': '',
+      'data.json': '',
+      'types.d.ts': '',
+      'x.int-spec.ts': '',
+    });
+    expect(conformanceDirectoryViolations(root)).toEqual([
+      'data.json',
+      'helper.ts',
+      'runner.js',
+      'types.d.ts',
+      'x.int-spec.ts',
+    ]);
+  });
+
+  it('catches nested violations, including a spec file hidden in a subdirectory', () => {
+    const root = fixture({
+      'ok.spec.ts': '',
+      'nested/hidden.spec.ts': '',
+      'nested/deeper/socket-client.ts': '',
+    });
+    expect(conformanceDirectoryViolations(root)).toEqual([
+      'nested/ (subdirectory)',
+      'nested/deeper/ (subdirectory)',
+      'nested/deeper/socket-client.ts',
+      'nested/hidden.spec.ts',
+    ]);
+  });
+
+  it('does not follow symlinks: a linked file or directory is itself a violation', () => {
+    const outside = fixture({ 'app.ts': '', 'pkg/index.ts': '' });
+    const root = fixture(
+      { 'ok.spec.ts': '' },
+      { 'linked.spec.ts': join(outside, 'app.ts'), 'linked-dir': join(outside, 'pkg') },
+    );
+    expect(conformanceDirectoryViolations(root)).toEqual([
+      'linked-dir (symlink)',
+      'linked.spec.ts (symlink)',
+    ]);
   });
 });

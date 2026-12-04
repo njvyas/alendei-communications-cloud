@@ -45,20 +45,73 @@ To allow platform administrators to onboard, edit, credential-seal, and connecti
    - Sealing/rotating credentials (`PUT /providers/:id/smpp-credential`).
    - Running **connect-only** connectivity diagnostics (`POST /providers/:id/smpp-connectivity-test`), which executes DNS → TCP → TLS → SMPP `bind` → optional `enquire_link` → `unbind` strictly without `submit_sm`, circuit admissions, or queue persistence.
    - Disabling or soft-deleting (`POST /providers/:id/disable`, `DELETE /providers/:id`).
+3. **Dedicated Operational Gate for Connect-Only Probes (clarified by P0-REV-03):**
+   - Probes are governed by their own ops-only flag, `SMPP_CONNECTIVITY_PROBE_ENABLED` (default `false`; environment only, never settable from the admin GUI or API). It is **independent of `SMPP_ADAPTER_ENABLED`**: with `SMPP_ADAPTER_ENABLED=false` (the Release 1 posture) the probe can still be enabled, and enabling the probe never enables the adapter, the dispatch worker, or any submit path. With the flag `false` the probe route answers `409` and opens no socket.
+   - Probes run only against providers whose `status = 'disabled'` and `deleted_at IS NULL`. An `active` or `draining` provider is refused, so a probe never consumes a bind slot of a live session or is mistaken for runtime health.
+   - The probe uses a **separate connector and connection type** that exposes `bind`, `enquire_link` and `unbind` only; it has no `submit_sm` method to call. It does not obtain, create or touch `SmppAdapter` sessions, `SmppLifecycle`, `ProviderSubmissionExecutor`, `CircuitAdmissions`, `SubmissionPermit`, the dispatcher or queue, provider `status`, health or circuit state, or tenant routing assignments. Its only persistent effect is an audit row with a sanitised outcome code.
+   - Bind mode is `bind_transmitter` (no receiver role). Any unsolicited `deliver_sm` received during the probe is answered with a temporary-failure status (`ESME_RX_T_APPN`) so the SMSC keeps the message for the real session; it is never parsed into a receipt.
+   - A probe success is a diagnostic only: it is not an activation pre-condition that can be satisfied automatically, and it never moves a provider out of `disabled`.
 
 ### 2.4 SSRF & Endpoint-Validation Policy for Connectivity Probes and Runtime Connects
-Both `SmppConnectivityProbeService` (P3) and runtime `SMPP_LIBRARY_CONNECTOR` (P2) must enforce deterministic egress controls:
-1. **Syntactic Validation:**
-   - Reject scheme prefixes (`http://`, `smpp://`), paths, query/fragments, userinfo (`@`), trailing dots/control chars, and wildcard `*` in `host`; enforce RFC 1123 FQDN or explicit IP literal (only when allowed).
+Both `SmppConnectivityProbeService` (P3) and runtime `SMPP_LIBRARY_CONNECTOR` (P2) must enforce the same deterministic egress guard, implemented once and shared (corrected and extended by P0-REV-03):
+1. **Syntactic Validation (implemented now in `provider-adapters/smpp/profile.ts`):**
+   - Reject scheme prefixes (`http://`, `smpp://`), paths, query/fragments, userinfo (`@`), brackets, trailing dots/control chars, and wildcard `*` in `host`; enforce RFC 1123 FQDN or explicit IP literal (only when allowed).
+   - **Non-canonical IPv4 literals are refused.** A host whose final label is all digits or a `0x` hex number is treated as an IPv4 literal and must be a canonical dotted quad: exactly four decimal octets `0..255` with no leading zeros. `127.1`, `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`, `127.000.000.001`, `01.2.3.4` are refused, because `getaddrinfo`/`inet_aton` would turn them into addresses that bypass a textual review.
+   - **IPv6 literals must parse** (`net.isIPv6`), and **zone identifiers (`%eth0`, `%25`) are refused** both here and in the resolution-time check: a scoped address names a host interface and is never a carrier endpoint.
    - Enforce `port` integer `1..65535` (disallowing privileged/host-local ports unless standard SMSC `2775`/`2776`/unprivileged `>= 1024` policy or explicit ops configuration is chosen).
-2. **DNS Rebinding Prevention (Single-Pin Lookup):**
-   - Resolve `host` once via `dns.lookup(..., { all: true })`, validate **every** returned IPv4/IPv6 address against the SSRF IP policy below, and connect directly to the validated pinned IP literal (`servername: originalHost` preserved for TLS SNI and X.509 SAN validation) so a second lookup cannot rebind to a loopback/metadata IP.
-3. **Denied IP Ranges (Fail Closed):**
-   - Unconditionally block unless explicitly exempted below: `0.0.0.0/8`, `127.0.0.0/8`, `::1/128`, `169.254.0.0/16` (cloud metadata `169.254.169.254`), `fe80::/10` (link-local), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (CGNAT), `fc00::/7` (ULA), `::/128`, IPv4-mapped IPv6 (`::ffff:0:0/96` unwrapped and checked identically), and multicast (`224.0.0.0/4`, `ff00::/8`).
+2. **Resolution, Pinning and DNS Rebinding:**
+   - Resolve `host` once per connection attempt via `dns.lookup(host, { all: true, verbatim: true })`. Validate **every** returned address against the denied ranges below; if **any** address is denied the host is refused (`EGRESS_POLICY_REFUSED`), rather than filtering to the "good" ones, so a split answer cannot be used to steer a later attempt.
+   - Connect directly to the validated, pinned IP literal (`host: pinnedIp`). The library performs no second lookup, so the name cannot be rebound between check and connect.
+   - **Re-resolution on reconnect:** every reconnect, rebind and probe resolves and validates again; a pinned IP is never cached across attempts. A name that later resolves to a denied address is refused at that point, and the session stays down.
+   - **No redirects:** SMPP has no redirect or referral mechanism, and the connector follows none. Any future field that names another endpoint (failover host, callback URL, receipt URL) must pass this same guard before use; nothing received from the SMSC is ever used as a connection target.
+3. **TLS Identity With a Pinned IP:**
+   - TLS connects to the pinned IP but sets `servername: originalHost` (the configured hostname, not the IP), with `rejectUnauthorized: true` and min TLS 1.2. Node uses `servername` both for SNI and for `checkServerIdentity`, so the certificate must carry `originalHost` in its SAN; a certificate valid only for the IP or for another name fails with `ERR_TLS_CERT_ALTNAME_INVALID`. Pinning therefore does not weaken hostname verification (pinned by `provider-adapters/smpp/smpp-transport.spec.ts`, "TLS to a pinned IP keeps hostname verification").
+   - `servername` is never set to an IP literal. If `host` is itself an IP literal (ops exemption only), no SNI is sent and the certificate must carry that IP as an IP SAN.
+4. **Denied IP Ranges (Fail Closed):** Unconditionally blocked unless explicitly exempted below. The machine-readable list is the source of truth and is pinned by `ssrf-deny-ranges.spec.ts`; the P2 guard must load or mirror it exactly.
+   - IPv4-mapped IPv6 (`::ffff:0:0/96`) is **unwrapped** and checked as IPv4. Every other IPv6 prefix that embeds or translates IPv4 (NAT64, 6to4, Teredo, IPv4-compatible, SIIT) is **denied outright**, because the embedded IPv4 address cannot be validated reliably for every translator.
+
+<!-- ssrf-deny-ranges:begin -->
+```text
+# IPv4
+0.0.0.0/8          this network
+10.0.0.0/8         private
+100.64.0.0/10      CGNAT shared address space
+127.0.0.0/8        loopback
+169.254.0.0/16     link-local, cloud metadata 169.254.169.254
+172.16.0.0/12      private
+192.0.0.0/24       IETF protocol assignments
+192.0.2.0/24       TEST-NET-1 documentation
+192.88.99.0/24     6to4 relay anycast (deprecated)
+192.168.0.0/16     private
+198.18.0.0/15      benchmarking
+198.51.100.0/24    TEST-NET-2 documentation
+203.0.113.0/24     TEST-NET-3 documentation
+224.0.0.0/4        multicast
+240.0.0.0/4        reserved
+255.255.255.255/32 limited broadcast
+# IPv6
+::/128             unspecified
+::1/128            loopback
+::/96              IPv4-compatible (deprecated)
+::ffff:0:0:0/96    SIIT IPv4-translated
+64:ff9b::/96       NAT64 well-known prefix
+64:ff9b:1::/48     NAT64 local-use prefix
+100::/64           discard-only
+2001::/32          Teredo
+2001:2::/48        benchmarking
+2001:db8::/32      documentation
+2002::/16          6to4
+fc00::/7           unique local
+fe80::/10          link-local
+fec0::/10          site-local (deprecated)
+ff00::/8           multicast
+```
+<!-- ssrf-deny-ranges:end -->
+
    - **Operational Exemptions (Ops Env-Only, Never Admin GUI):**
-     - `SMPP_ALLOW_PRIVATE_ENDPOINTS=true`: allowed only when `APP_ENV !== 'production'` (for local `FakeSmsc` / QA isolated VPC SMSCs); startup fails if set in `production`.
-     - `SMPP_PERMITTED_PRIVATE_CIDRS`: optional production/staging ops-configured CIDR list solely for dedicated VPN/DirectConnect carrier peering (still blocks loopback `127.0.0.0/8`, `::1`, and metadata `169.254.0.0/16` **even when set**).
-4. **Protocol & Rate Hardening:**
+     - `SMPP_ALLOW_PRIVATE_ENDPOINTS=true`: allowed only when `APP_ENV !== 'production'` (for local `FakeSmsc` / QA isolated VPC SMSCs); startup fails if set in `production`. Note: release hosts run `APP_ENV=staging`, so this check is not a host boundary on its own.
+     - `SMPP_PERMITTED_PRIVATE_CIDRS`: optional production/staging ops-configured CIDR list solely for dedicated VPN/DirectConnect carrier peering (still blocks loopback `127.0.0.0/8`, `::1`, metadata `169.254.0.0/16`, and every IPv4-embedding IPv6 prefix above **even when set**).
+5. **Protocol & Rate Hardening:**
    - Ephemeral probe socket uses `transport: 'tls'` (`rejectUnauthorized: true`, min TLS 1.2) when configured, bounded timeouts (3s DNS+TCP, 3s TLS, 4s bind+unbind, 10s hard total ceiling), strict `try/finally` socket `destroy()`, per-provider mutex + rate limit (e.g. max 5 probes/min per provider), and sanitized error responses (`DNS_FAILED`, `EGRESS_POLICY_REFUSED`, `TCP_CONNECT_FAILED`, `TLS_HANDSHAKE_FAILED`, `SMPP_BIND_FAILED`, `TIMEOUT`) without echoing resolved private IPs or secrets.
 
 ---

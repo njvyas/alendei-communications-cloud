@@ -202,6 +202,45 @@ const HOSTNAME =
   /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 /** A bracket-free IPv6 literal (hex groups and colons only). */
 const IPV6 = /^(?=.{2,39}$)[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$/;
+/** A label that `inet_aton` / WHATWG URL parsing reads as a number (decimal, octal or hex). */
+const NUMERIC_LABEL = /^(?:[0-9]+|0[xX][0-9A-Fa-f]*)$/;
+/** One canonical IPv4 octet: 0..255 in decimal, no leading zero. */
+const CANONICAL_OCTET = /^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])$/;
+
+/**
+ * P0-REV-03: the host must be a DNS name, a CANONICAL dotted-quad IPv4 literal, or a parseable
+ * IPv6 literal without a zone identifier. A host whose last label is numeric is an IPv4 literal
+ * to the resolver (`127.1`, `2130706433`, `0x7f.0.0.1`, `0177.0.0.1` all reach loopback), so it
+ * must be four canonical decimal octets; anything else is refused before any lookup happens.
+ */
+export function isPermittedSmppHostSyntax(host: string): boolean {
+  if (HOSTNAME.test(host)) {
+    const labels = host.split('.');
+    if (!NUMERIC_LABEL.test(labels[labels.length - 1]!)) return true;
+    return labels.length === 4 && labels.every((label) => CANONICAL_OCTET.test(label));
+  }
+  // IPV6 already excludes '%' (zone identifiers), brackets and embedded dotted quads.
+  return IPV6.test(host) && isStrictIpv6(host);
+}
+
+const HEX_GROUP = /^[0-9A-Fa-f]{1,4}$/;
+
+/**
+ * A pure RFC 4291 text-form check (hex groups only): eight groups, or fewer with exactly one
+ * `::`. Kept free of `node:net`: provider-adapter production code opens no sockets and imports
+ * no socket module (scope-creep guard B-1).
+ */
+function isStrictIpv6(host: string): boolean {
+  const halves = host.split('::');
+  if (halves.length > 2) return false;
+  const groups = (part: string) => (part === '' ? [] : part.split(':'));
+  const head = groups(halves[0]!);
+  const tail = halves.length === 2 ? groups(halves[1]!) : [];
+  const all = [...head, ...tail];
+  if (!all.every((g) => HEX_GROUP.test(g))) return false;
+  return halves.length === 2 ? all.length <= 7 : all.length === 8;
+}
+
 /** SMPP C-Octet strings are printable ASCII. */
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 const TM_CHAIN = /^[0-9]{1,30}(?:,[0-9]{1,30}){0,9}$/;
@@ -234,7 +273,7 @@ export function validateSmppProfile(value: unknown): SmppProfileValidation {
       errors.push(`smpp profile field '${safeKey(key)}' is not supported`);
   }
 
-  if (typeof v.host !== 'string' || !(HOSTNAME.test(v.host) || IPV6.test(v.host))) {
+  if (typeof v.host !== 'string' || !isPermittedSmppHostSyntax(v.host)) {
     errors.push('smpp.host must be a host name or IP address, without scheme, port or userinfo');
   }
   if (!isIntIn(v.port, 1, 65_535)) errors.push('smpp.port must be an integer from 1 to 65535');
