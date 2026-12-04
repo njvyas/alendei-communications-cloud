@@ -84,6 +84,13 @@ export const PERMISSIONS = {
    * so the catalogue is complete; no route checks it until 2.2.
    */
   PROVIDERS_TEST_SEND: 'providers.test_send',
+  /**
+   * Write, rotate and revoke a provider's sealed bind credential (SMPP P1, migration 0071;
+   * ADR-017 amendment §2.3). Distinct from `providers.manage`, so the custodian of a credential
+   * need not be the operator who changes provider traffic. Platform scope only. Inert in P1: the
+   * credential table's write policies name it, but no route accepts or lists it until P3.
+   */
+  PROVIDERS_CREDENTIALS_MANAGE: 'providers.credentials.manage',
 
   // --- Platform control plane (`RBAC.md` §3) -------------------------------
   /** Cross-tenant read of any organization's tenancy records. */
@@ -233,6 +240,7 @@ export const PERMISSION_CLASS: Readonly<Record<PermissionKey, PermissionClass>> 
   [P.PROVIDERS_READ]: 'platform_catalogue',
   [P.PROVIDERS_MANAGE]: 'platform_catalogue',
   [P.PROVIDERS_TEST_SEND]: 'platform_catalogue',
+  [P.PROVIDERS_CREDENTIALS_MANAGE]: 'platform_catalogue',
   [P.PLATFORM_TENANTS_READ]: 'platform',
   [P.PLATFORM_TENANTS_MANAGE]: 'platform',
   [P.PLATFORM_ROLES_ASSIGN]: 'platform',
@@ -325,6 +333,7 @@ export const PERMISSION_ALLOWED_SCOPES: Readonly<Record<PermissionKey, readonly 
     [P.PROVIDERS_READ]: EVERY_SCOPE,
     [P.PROVIDERS_MANAGE]: EVERY_SCOPE,
     [P.PROVIDERS_TEST_SEND]: EVERY_SCOPE,
+    [P.PROVIDERS_CREDENTIALS_MANAGE]: PLATFORM_ONLY_SCOPE,
     [P.PLATFORM_TENANTS_READ]: PLATFORM_ONLY_SCOPE,
     [P.PLATFORM_TENANTS_MANAGE]: PLATFORM_ONLY_SCOPE,
     [P.PLATFORM_ROLES_ASSIGN]: PLATFORM_ONLY_SCOPE,
@@ -389,18 +398,22 @@ export function grantConfers(
  * The permission keys that remain inert: catalogued, classified and possibly
  * carried by seeded roles, but neither accepted nor listed by the HTTP API.
  * None in Phase 3.3 (all content keys activated). Phase 7 PR 7-1: the four
- * billing and pricing keys, until the Phase 7 PR that adds their routes.
+ * billing and pricing keys, until the Phase 7 PR that adds their routes. SMPP
+ * P1: `providers.credentials.manage`, until P3 adds the credential routes.
  */
 export const INERT_PERMISSION_KEYS: readonly PermissionKey[] = Object.freeze([
   PERMISSIONS.BILLING_READ,
   PERMISSIONS.BILLING_MANAGE,
   PERMISSIONS.PRICING_READ,
   PERMISSIONS.PRICING_MANAGE,
+  // SMPP P1 (0071): catalogued for the credential table's RLS; no route until P3.
+  PERMISSIONS.PROVIDERS_CREDENTIALS_MANAGE,
 ]);
 
 /**
- * The permission keys the HTTP API accepts and lists: 47 of the 51 catalogue
- * keys (all but the four inert billing and pricing keys).
+ * The permission keys the HTTP API accepts and lists: every catalogue key except
+ * the inert ones (the four billing and pricing keys and, since SMPP P1,
+ * `providers.credentials.manage`).
  * Activated in Phase 3.1: contacts.*, templates.*, suppressions.*.
  * Activated in Phase 3.3: messages.read, messages.send.
  */

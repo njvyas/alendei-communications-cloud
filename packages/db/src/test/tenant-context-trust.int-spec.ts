@@ -252,6 +252,9 @@ describe('tenant-context trust model — what acc_app can do with session variab
     'fn_organizations_guard_reseller_id',
     'fn_protect_system_role_permissions',
     'fn_protect_system_roles',
+    // SMPP P1 (0071, DBSEC-7): revokes the active credential when its provider is deleted or leaves
+    // smpp. Definer so the revocation happens whatever credential permission the writer holds.
+    'fn_providers_revoke_credentials',
     'fn_roles_guard_allowed_scope_types',
     'fn_user_roles_org_admin_guard',
     'fn_user_roles_platform_admin_guard',

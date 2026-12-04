@@ -16,6 +16,23 @@ import {
 import { SimulatorAdapter } from './simulator.adapter';
 import { ProviderSubmissionExecutor } from './submission-executor';
 import type { SubmissionTimer } from './submission-timer';
+import { SmppAdapter } from './smpp/smpp.adapter';
+import { DISABLED_SMPP_RUNTIME } from './smpp/smpp-runtime';
+
+/**
+ * R-2 (03-Dec-2026): the SMPP adapter as a disabled deployment builds it (no profiles, a
+ * credential source that never resolves), so a test registry matches PROVIDER_ADAPTER_KEYS.
+ */
+const disabledSmppAdapter = (): SmppAdapter =>
+  new SmppAdapter({
+    providers: DISABLED_SMPP_RUNTIME.providers,
+    bindSecrets: DISABLED_SMPP_RUNTIME.bindSecrets,
+    receiptKeys: () => Promise.reject(new Error('no receipt keys in this test')),
+  });
+const withDisabledSmpp = (adapters: readonly GuardedProviderAdapter[]): GuardedProviderAdapter[] =>
+  adapters.some((a) => a.adapterKey === 'smpp')
+    ? [...adapters]
+    : [...adapters, disabledSmppAdapter()];
 
 /**
  * ADR-015 R-13 — compile-time fixtures. Each `@ts-expect-error` below is
@@ -53,7 +70,11 @@ const result: ProviderSubmissionResult = {
 
 function rig() {
   const ledger = new CircuitAdmissions(timer);
-  const executor = new ProviderSubmissionExecutor(timer, ledger, [new SimulatorAdapter(timer)]);
+  const executor = new ProviderSubmissionExecutor(
+    timer,
+    ledger,
+    withDisabledSmpp([new SimulatorAdapter(timer)]),
+  );
   const store = new ProviderStateStore({} as never, ledger, { now: () => new Date(0) });
   return { ledger, executor, store, adapter: new SimulatorAdapter(timer).forBehavior('SUCCESS') };
 }

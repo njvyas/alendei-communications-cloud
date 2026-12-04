@@ -1,5 +1,7 @@
 import {
+  PROVIDER_FAILURE_CATEGORIES,
   PROVIDER_SUBMISSION_DEFAULTS,
+  RETRYABLE_FAILURE_CATEGORIES,
   type ChannelCode,
   type ProviderAdapter,
   type ProviderAdapterCapabilities,
@@ -240,6 +242,12 @@ export interface AdmissionRedeemer {
   redeem(admission: unknown, submission: ProviderSubmission): Redemption;
   authorize(redemption: Redemption, target: GuardedProviderAdapter): SubmissionPermit;
   settle(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission;
+  /**
+   * R-9 (03-Dec-2026): settles a redeemed admission that the executor refused BEFORE any
+   * adapter was authorised or called — a local rejection, recorded like any result. Refused
+   * once a permit exists, and for anything but a local rejection.
+   */
+  refuse(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission;
 }
 
 /**
@@ -297,6 +305,8 @@ export class CircuitAdmissions {
         this.#authorize(redemption, target),
       settle: (redemption: Redemption, result: ProviderSubmissionResult) =>
         this.#settle(redemption, result),
+      refuse: (redemption: Redemption, result: ProviderSubmissionResult) =>
+        this.#refuse(redemption, result),
     });
   }
 
@@ -361,6 +371,36 @@ export class CircuitAdmissions {
     const record = this.#own(redemptionRecord(redemption));
     if (record.state !== 'invoked') {
       throw new CircuitAdmissionRequired('no provider call was made under this admission');
+    }
+    record.result = deepFrozenCopy(result);
+    record.state = 'settled';
+    return mintSettled(record);
+  }
+
+  #refuse(redemption: Redemption, result: ProviderSubmissionResult): SettledSubmission {
+    const record = this.#own(redemptionRecord(redemption));
+    if (record.state !== 'redeemed' || record.target !== null) {
+      throw new CircuitAdmissionRequired(
+        'only an admission no adapter was authorised for can be refused',
+      );
+    }
+    if (result?.outcome !== 'rejected' || result.failure?.origin !== 'local') {
+      throw new CircuitAdmissionRequired('a refusal must be a local rejection');
+    }
+    // Review R9-F3: the refusal answers this admission's own submission, with a contract
+    // category whose retryability is the platform's, not the caller's.
+    if (
+      result.submissionId !== record.submissionId ||
+      result.correlationId !== record.correlationId
+    ) {
+      throw new CircuitAdmissionRequired('a refusal must answer the redeemed submission');
+    }
+    const { category, retryable } = result.failure;
+    if (
+      !PROVIDER_FAILURE_CATEGORIES.includes(category) ||
+      retryable !== RETRYABLE_FAILURE_CATEGORIES.includes(category)
+    ) {
+      throw new CircuitAdmissionRequired('a refusal must carry a contract failure category');
     }
     record.result = deepFrozenCopy(result);
     record.state = 'settled';

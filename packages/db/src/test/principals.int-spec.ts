@@ -104,8 +104,12 @@ const TABLES = [
   // Phase 2.4 (migration 0024): the configuration revision, one row.
   'provider_configuration_revision',
   'provider_cost_rates',
+  // SMPP P1 (migration 0071): sealed bind credentials (envelopes only; acc_app writes without
+  // read-back, the worker reads through app_smpp_bind_credential) and non-secret SMPP profiles.
+  'provider_credentials',
   // Phase 2.3 (migration 0022): append-only health samples, same global posture.
   'provider_health',
+  'provider_smpp_profiles',
   'providers',
   'resellers',
   'role_permissions',
@@ -185,6 +189,8 @@ const EXPECTED_GRANTS: Record<string, Record<string, string>> = {
     provider_health: 'INSERT,SELECT',
     // Phase 7 PR 7-2: append-only.
     provider_cost_rates: 'INSERT,SELECT',
+    // SMPP P1 (0071): platform scope; written with providers.manage; no DELETE.
+    provider_smpp_profiles: 'INSERT,SELECT,UPDATE',
     providers: 'INSERT,SELECT,UPDATE',
     resellers: 'INSERT,SELECT',
     role_permissions: 'DELETE,INSERT,SELECT',
@@ -248,6 +254,22 @@ const EXPECTED_COLUMN_GRANTS: Record<string, Record<string, Record<string, strin
         'response_status_code',
         'status',
       ],
+    },
+    // SMPP P1 (0071): column grants only. The envelope may be inserted but never selected,
+    // so no statement acc_app runs can return it; only status and retirement time change.
+    provider_credentials: {
+      INSERT: ['created_by_user_id', 'envelope', 'kek_id', 'provider_id', 'version'],
+      SELECT: [
+        'created_at',
+        'created_by_user_id',
+        'id',
+        'kek_id',
+        'provider_id',
+        'retired_at',
+        'status',
+        'version',
+      ],
+      UPDATE: ['retired_at', 'status'],
     },
     organizations: {
       UPDATE: [

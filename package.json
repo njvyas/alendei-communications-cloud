@@ -53,6 +53,7 @@
     "postcss": "^8.5.28",
     "body-parser": "^2.4.0",
     "multer": "^2.5.0",
+    "findhit-proxywrap": "0.3.13",
     "cross-spawn": "^7.1.0"
   }
 }

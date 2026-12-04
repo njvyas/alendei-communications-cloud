@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import {
   PROVIDER_FAILURE_CATEGORIES,
+  SIMULATOR_ADAPTER_KEY,
   PROVIDER_HEALTH_DEFAULTS,
   RETRYABLE_FAILURE_CATEGORIES,
   type ParsedWebhookRequest,
@@ -29,6 +30,10 @@ import {
   type SettledSubmission,
 } from './circuit-admission';
 import { SimulatorAdapter, SimulatorWebhookKeyUnavailable } from './simulator.adapter';
+import {
+  canonicalizeE164Recipient,
+  MAX_PERMITTED_REAL_RECIPIENTS,
+} from './smpp/recipient-allowlist';
 import { WebhookSigningKeyUnavailable } from '../webhooks/simulator-webhook-key';
 import type { SubmissionTimer } from './submission-timer';
 
@@ -76,17 +81,39 @@ export class ProviderSubmissionExecutor {
   readonly #redeemer: AdmissionRedeemer;
   readonly #registry: ProviderAdapterRegistry;
   readonly #metrics: MetricsService | undefined;
+  readonly #permittedRealRecipients: ReadonlySet<string>;
 
+  /**
+   * `options.permittedRealRecipients` (R-9, `REAL_PROVIDER_PERMITTED_RECIPIENTS`): the only
+   * recipients any non-simulator adapter may be asked to send to. Fail closed: absent or
+   * empty, no real-provider submission is permitted at all.
+   */
   constructor(
     timer: SubmissionTimer,
     admissions: CircuitAdmissions,
     adapters: readonly GuardedProviderAdapter[],
     metrics?: MetricsService,
+    options: { readonly permittedRealRecipients?: readonly string[] } = {},
   ) {
     this.#timer = timer;
     this.#redeemer = admissions.claimRedeemer();
     this.#registry = new ProviderAdapterRegistry(adapters);
     this.#metrics = metrics;
+    // Configured entries must be strict canonical E.164 with `+` and no whitespace (review R9-F4).
+    const permitted = options.permittedRealRecipients ?? [];
+    const canonicalPermitted = permitted.map((entry) =>
+      canonicalizeE164Recipient(entry, { requireLeadingPlus: true }),
+    );
+    if (
+      permitted.length > MAX_PERMITTED_REAL_RECIPIENTS ||
+      canonicalPermitted.some((entry) => entry === null)
+    ) {
+      // Fixed message: never a number (review R9-F4; the schema refuses these at start-up too).
+      throw new RangeError(
+        `permittedRealRecipients must be at most ${MAX_PERMITTED_REAL_RECIPIENTS} E.164 numbers with +`,
+      );
+    }
+    this.#permittedRealRecipients = new Set(canonicalPermitted as string[]);
   }
 
   /** The registered adapter keys (for the `422` an unregistered key is answered with). */
@@ -167,6 +194,25 @@ export class ProviderSubmissionExecutor {
     const adapter = this.#target(redemption.adapterKey, variant, (a, v) =>
       a.forBehavior(v as SimulatorBehavior),
     );
+    // R-9: a real (non-simulator) provider is asked to send only to a permitted recipient.
+    // Decided before any permit exists, so the adapter is never authorised or called.
+    if (
+      redemption.adapterKey !== SIMULATOR_ADAPTER_KEY &&
+      !this.#permittedRealRecipients.has(canonicalizeE164Recipient(submission.recipient) ?? '')
+    ) {
+      const refused = rejected(
+        submission,
+        'INVALID_RECIPIENT',
+        'The recipient is not permitted for a real provider on this deployment',
+        0,
+      );
+      const settled = this.#redeemer.refuse(redemption, refused);
+      this.#metrics?.providerSubmissions.inc({
+        channel: redemption.channel,
+        outcome: 'invalid_recipient',
+      });
+      return settled;
+    }
     const permit = this.#redeemer.authorize(redemption, adapter);
     const result = await this.#run(adapter, redemption, submission, permit);
     const settled = this.#redeemer.settle(redemption, result);
@@ -304,6 +350,8 @@ export class ProviderSubmissionExecutor {
     return normalize(raced, submission, elapsed());
   }
 }
+
+export { MAX_PERMITTED_REAL_RECIPIENTS };
 
 /**
  * A failure the executor decides itself — a timeout, an adapter that threw, a

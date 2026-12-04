@@ -38,6 +38,59 @@ const matches = (pattern: RegExp, render: (f: { rel: string }, m: RegExpMatchArr
     ),
   ].sort();
 
+/**
+ * SMPP P1 (CTO authorisation 04-Dec-2026; ADR-013 and ADR-017 amendments): the one migration
+ * that stores provider bind credentials, and every credential-shaped identifier it may contain.
+ * Each is an identifier of the sealed-envelope table and its guards, the dedicated NOLOGIN
+ * owner, the worker's definer lookup, the catalogue permission, or one of the bind-field NAMES
+ * that the profile CHECK refuses (`password`, `passwd`, `secret`, `bindPassword`,
+ * `credentialRef`, `credential`). A new identifier fails the scan below until it is reviewed.
+ */
+const SMPP_P1_MIGRATION = '0071_smpp_p1_provider_credential_storage.sql';
+const SMPP_P1_STORAGE_0071 = new Set([
+  'provider_credentials',
+  'provider_credentials_created_active',
+  'provider_credentials_created_by_user_id_idx',
+  'provider_credentials_created_by_user_id_users_id_fk',
+  'provider_credentials_envelope_format',
+  'provider_credentials_envelope_kid',
+  'provider_credentials_immutable',
+  'provider_credentials_kek_id_format',
+  'provider_credentials_one_active_key',
+  'provider_credentials_platform_insert',
+  'provider_credentials_platform_read',
+  'provider_credentials_platform_update',
+  'provider_credentials_provider_id_providers_id_fk',
+  'provider_credentials_provider_version_key',
+  'provider_credentials_retired_at',
+  'provider_credentials_retired_at_once',
+  'provider_credentials_smpp_credential_owner_select',
+  'provider_credentials_status',
+  'provider_credentials_status_forward',
+  'provider_credentials_version_advances',
+  'provider_credentials_version_positive',
+  'fn_provider_credentials_guard',
+  'trg_provider_credentials_configuration_changed',
+  'trg_provider_credentials_guard',
+  'trg_provider_credentials_live_smpp',
+  // DBSEC-7: a provider's deletion, or its move off smpp, revokes its active credential.
+  'fn_providers_revoke_credentials',
+  'trg_providers_revoke_credentials',
+  'acc_smpp_credential_owner',
+  'providers_smpp_credential_owner_select',
+  'app_smpp_bind_credential',
+  // the permission key providers.credentials.manage
+  'credentials',
+  // the profile CHECK: the bind-field names it refuses, and its constraint name
+  'provider_smpp_profiles_no_secret_field',
+  'password',
+  'passwd',
+  'secret',
+  'bindPassword',
+  'credentialRef',
+  'credential',
+]);
+
 /** Provider code: the registry, the adapters, their contracts and the catalogue schema. */
 const isProviderCode = (rel: string) =>
   /^apps\/api\/src\/(providers|provider-adapters)\//.test(rel) ||
@@ -69,7 +122,13 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/auth/jwt.service.ts', // the JWT signing secret
       'apps/api/src/cli/bootstrap.ts', // the bootstrap administrator password
       'apps/api/src/cli/dev-fixture/environment.ts', // the dev/test fixture passwords
+      // R-1 (03-Dec-2026): the operator's sealing command resolves the provider credential
+      // key-encryption key (deployment plane); it reads the credential from stdin, never stores it.
+      'apps/api/src/cli/provider-credential-seal.ts',
       'apps/api/src/common/http/http.module.ts', // the cursor-signing key
+      // R-2 (CTO authorisation 03-Dec-2026): the SMPP deployment plane builds the provider
+      // credential cache (sealed envelopes, R-1) and hands provider code only a token.
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts',
       // Phase 5.0 PR-C: the ingress-key pepper (OD-6) and the simulator's NON-PRODUCTION
       // receipt-signing key (spec §E.4) — deployment plane, not provider credentials.
       'apps/api/src/webhooks/webhook-key-material.module.ts',
@@ -88,7 +147,18 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/cli/bootstrap.ts: secrets.resolve(passwordRef)',
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(operatorRef)',
       'apps/api/src/cli/dev-fixture/environment.ts: secrets.resolve(userRef)',
+      // R-1: the sealing command resolves the key-encryption key only (deployment plane).
+      'apps/api/src/cli/provider-credential-seal.ts: secrets.resolve(kekReference)',
       'apps/api/src/common/http/http.module.ts: secrets.resolve(config.secrets.jwtSecretRef)',
+      // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+      // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+      // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+      // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+      // Provider code does not import the secrets module: the cache is injected.
+      // The call is the injected `ProviderCredentialCache.resolve(credentialRef)`; the adapter
+      // never holds SecretsPort. This deviates from ADR-017 §2 item 2 (executor-side, per call):
+      // an SMPP session binds once, not per submission.
+      'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: bindSecrets.resolve(ref)',
       'apps/api/src/webhooks/webhook-key-material.module.ts: secrets.resolve(reference)',
     ]);
   });
@@ -105,6 +175,21 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'apps/api/src/openapi/accepted-credentials.decorator.ts: AcceptedCredentials',
       'apps/api/src/openapi/accepted-credentials.decorator.ts: CREDENTIALS',
       'apps/api/src/openapi/accepted-credentials.decorator.ts: Credential',
+      // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+      // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+      // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+      // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+      // Provider code does not import the secrets module: the cache is injected.
+      'apps/api/src/provider-adapters/smpp/profile.ts: SMPP_CREDENTIAL_REFERENCE',
+      'apps/api/src/provider-adapters/smpp/session.ts: SmppBindSecret',
+      // R-2: the source interface moved, unchanged, out of the adapter into its config types.
+      'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecretSource',
+      // SMPP P1 (CTO authorisation 04-Dec-2026; ADR-017 amendment §2.1, §2.3): the MASKED status
+      // contract of a stored bind credential — configured, version, kekId, updatedAt. No value,
+      // envelope or reference field exists in any of these shapes. No route uses them until P3.
+      'packages/contracts/src/provider-smpp.ts: PROVIDER_CREDENTIAL_STATUSES',
+      'packages/contracts/src/provider-smpp.ts: ProviderCredentialStatus',
+      'packages/contracts/src/provider-smpp.ts: ProviderCredentialStatusDto',
       'packages/db/src/cli/role-reconcile.ts: RoleCredential', // database role passwords (deployment plane)
     ]);
   });
@@ -143,6 +228,39 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
         'packages/contracts/src/providers.ts: passwd',
         'packages/contracts/src/providers.ts: password',
         'packages/contracts/src/providers.ts: secret',
+        // SMS R1 W1-6/W1-7 (owner authorisation 27-Nov-2026, item 4): the SMPP bind credential, by
+        // reference only. The profile holds a `<backend>:<locator>` reference; the secrets module
+        // (`secrets/provider-credential.ts`) resolves it, at each bind, into a redacted
+        // `ResolvedCredential` (M2-AR-2, -4, -5); the session reveals it only into the bind PDU.
+        // Provider code does not import the secrets module: the cache is injected.
+        'apps/api/src/provider-adapters/smpp/profile.ts: SMPP_CREDENTIAL_REFERENCE',
+        'apps/api/src/provider-adapters/smpp/profile.ts: credentialRef',
+        'apps/api/src/provider-adapters/smpp/session.ts: BIND_PASSWORD',
+        'apps/api/src/provider-adapters/smpp/session.ts: SmppBindSecret',
+        'apps/api/src/provider-adapters/smpp/session.ts: bind_secret_unavailable',
+        'apps/api/src/provider-adapters/smpp/session.ts: bind_secret_unusable',
+        'apps/api/src/provider-adapters/smpp/session.ts: credential',
+        'apps/api/src/provider-adapters/smpp/session.ts: invalidateCredential',
+        'apps/api/src/provider-adapters/smpp/session.ts: password',
+        'apps/api/src/provider-adapters/smpp/session.ts: secret',
+        'apps/api/src/provider-adapters/smpp/smpp-transport.ts: password',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: bindSecrets',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credential',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: credentialRef',
+        'apps/api/src/provider-adapters/smpp/smpp.adapter.ts: invalidateCredential',
+        // R-2 (CTO authorisation 03-Dec-2026): registration. The module passes the injected
+        // credential source (a token from the deployment plane) to the adapter; the config types
+        // and runtime token name that source. Provider code still holds no SecretsPort and no value.
+        'apps/api/src/provider-adapters/provider-adapters.module.ts: bindSecrets',
+        'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecret',
+        'apps/api/src/provider-adapters/smpp/smpp-config.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp-runtime.ts: SmppBindSecretSource',
+        'apps/api/src/provider-adapters/smpp/smpp-runtime.ts: bindSecrets',
+        // SMPP P1 (CTO authorisation 04-Dec-2026): the masked-status contract only (see above).
+        'packages/contracts/src/provider-smpp.ts: PROVIDER_CREDENTIAL_STATUSES',
+        'packages/contracts/src/provider-smpp.ts: ProviderCredentialStatus',
+        'packages/contracts/src/provider-smpp.ts: ProviderCredentialStatusDto',
       ].sort(),
     );
   });
@@ -152,7 +270,32 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       files
         .filter((f) => /provider_?credentials?|providerCredentials?/i.test(f.text))
         .map((f) => f.rel),
-    ).toEqual([]);
+    ).toEqual(
+      [
+        // SMS R1 W1-6/W1-7 (owner item 4): resolution of a provider credential REFERENCE inside
+        // the secrets module (M2-AR-2, -4, -5). No table, column or stored value: the migration
+        // check below still forbids `provider_credentials` in every migration.
+        'apps/api/src/secrets/provider-credential.ts',
+        // R-1 (CTO authorisation 03-Dec-2026): sealing of a provider credential (AES-256-GCM
+        // envelope bound to its reference), inside the secrets module. Pure: no table, column,
+        // stored value or I/O; the envelope itself lives in the secrets backend.
+        'apps/api/src/secrets/provider-credential-seal.ts',
+        // R-1: the operator's sealing command (stdin in, envelope out; nothing stored).
+        'apps/api/src/cli/provider-credential-seal.ts',
+        // R-1/R-2: the key-encryption key REFERENCE setting (PROVIDER_CREDENTIAL_KEK_REF) and the
+        // deployment plane that builds the credential cache. References only; no table or value.
+        'apps/api/src/config/app-config.service.ts',
+        'apps/api/src/config/env.schema.ts',
+        'apps/api/src/provider-runtime/smpp-runtime.module.ts',
+        // SMPP P1 (CTO authorisation 04-Dec-2026; ADR-017 amendment §2.1–§2.2): the ONLY code
+        // that names the provider_credentials table — inside the secrets module, parameterised
+        // SQL, masked status out, the worker's envelope only through app_smpp_bind_credential.
+        // Not registered with Nest in P1 (no route, worker or session reaches it).
+        'apps/api/src/secrets/provider-credential-store.ts',
+        // SMPP P1: the masked-status contract (no table access; types and constants only).
+        'packages/contracts/src/provider-smpp.ts',
+      ].sort(),
+    );
     const dir = join(ROOT, 'packages/db/migrations');
     const migrations = readdirSync(dir)
       .filter((n) => /^\d{4}_.*\.sql$/.test(n))
@@ -163,9 +306,11 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
           .replace(/\/\*[\s\S]*?\*\//g, ''),
       }));
     expect(migrations.filter((m) => m.n.startsWith('0024_')).length).toBe(1);
-    expect(migrations.filter((m) => /provider_credentials/i.test(m.sql)).map((m) => m.n)).toEqual(
-      [],
-    );
+    // SMPP P1 (CTO authorisation 04-Dec-2026): migration 0071 is the one migration that creates
+    // and names provider_credentials. Its shape is pinned exactly in the P1 test below.
+    expect(migrations.filter((m) => /provider_credentials/i.test(m.sql)).map((m) => m.n)).toEqual([
+      SMPP_P1_MIGRATION,
+    ]);
     const phase2 = migrations.filter((m) => Number(m.n.slice(0, 4)) >= 18);
     // 0018–0024 at the end of Phase 2; a later migration is checked the same way.
     expect(phase2.length).toBeGreaterThanOrEqual(7);
@@ -310,6 +455,8 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
     ]);
     const phase8b3bScheduler = migrations.find((m) => m.n.startsWith('0070_'));
     expect(phase8b3bScheduler).toBeDefined();
+    const smppP1Storage = migrations.find((m) => m.n === SMPP_P1_MIGRATION);
+    expect(smppP1Storage).toBeDefined();
     expect(
       phase2.flatMap((m) =>
         [...m.sql.matchAll(/\w*(?:credential|secret|passw|api_?key|token)\w*/gi)]
@@ -329,8 +476,97 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
           .filter((x) => !(m === phase8c4Triggers && JOURNEY_SCHEDULE_FENCING_0065.has(x[0])))
           .filter((x) => !(m === phase8b3Automation && CAMPAIGN_AUTOMATION_0068.has(x[0])))
           .filter((x) => !(m === phase8b3bScheduler && CAMPAIGN_INITIATOR_0070.has(x[0])))
+          .filter((x) => !(m === smppP1Storage && SMPP_P1_STORAGE_0071.has(x[0])))
           .map((x) => `${m.n}: ${x[0]}`),
       ),
     ).toEqual([]);
+  });
+
+  it('SMPP P1 (0071): provider_credentials holds sealed envelopes only, writable by acc_app without read-back, readable by the worker only through the definer lookup', () => {
+    const sql = readFileSync(join(ROOT, 'packages/db/migrations', SMPP_P1_MIGRATION), 'utf8')
+      .replace(/--.*$/gm, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    // Exactly two tables, and the credential table has exactly these columns: no plaintext,
+    // hash, reference or "secret" column can be added without failing here.
+    expect([...sql.matchAll(/CREATE\s+TABLE\s+"?(\w+)"?/gi)].map((m) => m[1])).toEqual([
+      'provider_smpp_profiles',
+      'provider_credentials',
+    ]);
+    const table = /CREATE TABLE "provider_credentials" \(([\s\S]*?)\n\);/.exec(sql)?.[1] ?? '';
+    expect([...table.matchAll(/^\s*"(\w+)"\s/gm)].map((m) => m[1])).toEqual([
+      'id',
+      'provider_id',
+      'version',
+      'kek_id',
+      'envelope',
+      'status',
+      'created_by_user_id',
+      'created_at',
+      'retired_at',
+    ]);
+    // Only the fixed-length accpc2 grammar is storable, and its kid must be the row's kek_id.
+    expect(table).toContain(
+      `"envelope" ~ '^accpc2\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]{172}[A-Za-z0-9_-]{172}\\.[A-Za-z0-9_-]{22}$'`,
+    );
+    expect(table).toContain(
+      `split_part("provider_credentials"."envelope", '.', 2) = "provider_credentials"."kek_id"`,
+    );
+    // Every grant on the table: acc_app writes without reading the envelope; the owner reads.
+    expect(
+      [...sql.matchAll(/^(GRANT|REVOKE)\b[^;]*\bON\s+"provider_credentials"[^;]*;/gim)].map((m) =>
+        m[0].replace(/\s+/g, ' '),
+      ),
+    ).toEqual([
+      'REVOKE ALL ON "provider_credentials" FROM PUBLIC;',
+      'GRANT SELECT ("id", "provider_id", "version", "kek_id", "status", "created_by_user_id", "created_at", "retired_at") ON "provider_credentials" TO acc_app;',
+      'GRANT INSERT ("provider_id", "version", "kek_id", "envelope", "created_by_user_id") ON "provider_credentials" TO acc_app;',
+      'GRANT UPDATE ("status", "retired_at") ON "provider_credentials" TO acc_app;',
+      'GRANT SELECT ("provider_id", "version", "kek_id", "envelope", "status") ON "provider_credentials" TO acc_smpp_credential_owner;',
+    ]);
+    // The one function that returns an envelope: definer, fixed search_path, owned by the
+    // NOLOGIN owner, executable by acc_dispatch alone. No other EXECUTE grant in 0071.
+    const fn =
+      /CREATE FUNCTION public\.app_smpp_bind_credential\(p_provider_id uuid\)([\s\S]*?)\$\$;/.exec(
+        sql,
+      )?.[1] ?? '';
+    expect(fn).toContain('SECURITY DEFINER');
+    expect(fn).toContain('SET search_path = pg_catalog, pg_temp');
+    expect(fn).not.toMatch(/claim|message/i);
+    expect(sql).toContain(
+      'ALTER FUNCTION public.app_smpp_bind_credential(uuid) OWNER TO acc_smpp_credential_owner;',
+    );
+    expect([...sql.matchAll(/GRANT EXECUTE[^;]*;/gi)].map((m) => m[0])).toEqual([
+      'GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_dispatch;',
+    ]);
+    expect(sql).toMatch(/CREATE ROLE acc_smpp_credential_owner NOLOGIN /);
+    // DBSEC-7: the only other definer function in 0071 is the revocation trigger. Its body is
+    // one fixed UPDATE that moves the active row to revoked; it reads and returns no envelope.
+    expect([...sql.matchAll(/SECURITY DEFINER/g)]).toHaveLength(2);
+    const revoke =
+      /CREATE FUNCTION fn_providers_revoke_credentials\(\) RETURNS trigger([\s\S]*?)\$\$;/.exec(
+        sql,
+      )?.[1] ?? '';
+    expect(revoke).toContain('SECURITY DEFINER SET search_path = pg_catalog, pg_temp');
+    expect(revoke).not.toMatch(/envelope|SELECT|EXECUTE|claim|message/i);
+    expect(
+      revoke.match(
+        /UPDATE public\.provider_credentials\s+SET status = 'revoked', retired_at = pg_catalog\.now\(\)\s+WHERE provider_id = NEW\.id AND status = 'active';/,
+      ),
+    ).not.toBeNull();
+    expect(sql).toContain('REVOKE ALL ON FUNCTION fn_providers_revoke_credentials() FROM PUBLIC;');
+  });
+
+  it('R-2 (review R2-F3): the SMPP runtime token, which carries the credential source, is named only by its definition, its deployment-plane provider and ProviderAdaptersModule', () => {
+    // SmppRuntimeModule is @Global, so this pin is what keeps any other module from injecting
+    // the credential source.
+    const users = files
+      .filter((f) => /\bSMPP_RUNTIME\b/.test(f.text))
+      .map((f) => f.rel)
+      .sort();
+    expect(users).toEqual([
+      'apps/api/src/provider-adapters/provider-adapters.module.ts',
+      'apps/api/src/provider-adapters/smpp/smpp-runtime.ts',
+      'apps/api/src/provider-runtime/smpp-runtime.module.ts',
+    ]);
   });
 });

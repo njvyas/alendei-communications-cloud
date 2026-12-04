@@ -9,7 +9,7 @@
  */
 import type { Pool } from 'pg';
 
-import { DB_ROLES } from '../constants';
+import { DB_ROLES, DEFINER_OWNER_ROLES } from '../constants';
 
 /** Reference/template databases that must never be the target. */
 export const REFERENCE_DATABASES: readonly string[] = Object.freeze([
@@ -154,5 +154,60 @@ export async function reconcileRoles(
     ).rows[0]?.literal;
     if (!literal) throw new Error(`failed to quote password for role ${role}`);
     await pool.query(`ALTER ROLE ${role} LOGIN PASSWORD ${literal}`);
+  }
+}
+
+/** A definer-owner role that broke its posture; the reconcile refuses rather than repairs it. */
+export class DefinerOwnerPostureRefused extends Error {
+  constructor(readonly reasons: readonly string[]) {
+    super(`Refusing role reconciliation:\n${reasons.map((r) => `  - ${r}`).join('\n')}`);
+    this.name = 'DefinerOwnerPostureRefused';
+  }
+}
+
+/**
+ * Keeps every definer-owner role (`DEFINER_OWNER_ROLES`) inert, then verifies it.
+ *
+ * - Enforces the attributes: `NOLOGIN`, no password, no superuser, database, role, replication
+ *   or BYPASSRLS attribute, `NOINHERIT`. Idempotent; it never grants anything.
+ * - Refuses (throws, after the attribute statement) when any role is a member of a definer owner,
+ *   or a definer owner is a member of any role. A member could `SET ROLE` to the owner and read
+ *   what the owner's functions read; a membership is removed by a person, never silently here.
+ * - Refuses when a definer owner does not exist (run `npm run db:migrate` first).
+ */
+export async function reconcileDefinerOwnerRoles(pool: Pool): Promise<void> {
+  const owners: readonly string[] = Object.values(DEFINER_OWNER_ROLES);
+  const { rows } = await pool.query<{ rolname: string }>(
+    'SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])',
+    [owners],
+  );
+  const present = new Set(rows.map((r) => r.rolname));
+  const missing = owners.filter((role) => !present.has(role));
+  if (missing.length > 0) {
+    throw new Error(
+      `definer-owner roles missing (run npm run db:migrate first): ${missing.join(', ')}`,
+    );
+  }
+  for (const role of owners) {
+    // The role name is safe by construction: it comes from the fixed constant above.
+    await pool.query(
+      `ALTER ROLE ${role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL`,
+    );
+  }
+  const memberships = await pool.query<{ member: string; role: string }>(
+    `SELECT m.rolname AS member, r.rolname AS role
+       FROM pg_auth_members am
+       JOIN pg_roles m ON m.oid = am.member
+       JOIN pg_roles r ON r.oid = am.roleid
+      WHERE m.rolname = ANY($1::text[]) OR r.rolname = ANY($1::text[])
+      ORDER BY 1, 2`,
+    [owners],
+  );
+  if (memberships.rows.length > 0) {
+    throw new DefinerOwnerPostureRefused(
+      memberships.rows.map(
+        (m) => `${m.member} is a member of ${m.role}: a definer owner takes part in no membership`,
+      ),
+    );
   }
 }

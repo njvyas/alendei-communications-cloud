@@ -698,7 +698,8 @@ describe('Phase 2.1 provider and channel registry', () => {
         .expect(422);
       expect(unknown.body.error).toMatchObject({
         code: ERROR_CODES.PROVIDER_ADAPTER_UNKNOWN,
-        details: { adapterKeys: ['simulator'] },
+        // R-2 (03-Dec-2026): the generic SMPP adapter is registered (disabled by default).
+        details: { adapterKeys: ['simulator', 'smpp'] },
       });
       await call('post', tokens.platform!, '/providers')
         .send({ channelId: channels.sms, name: providerName(), adapterKey: 'Acme SMS' })
@@ -1179,6 +1180,9 @@ describe('Phase 2.1 provider and channel registry', () => {
         `providers_platform_observation_update:UPDATE:{acc_app}:${OBSERVE}:${OBSERVE}`,
         `providers_platform_read:SELECT:{acc_app}:${READ}:null`,
         `providers_platform_update:UPDATE:{acc_app}:${WRITE}:${WRITE}`,
+        // SMPP P1 (migration 0071): the bind-lookup owner (NOLOGIN, owns only
+        // app_smpp_bind_credential) sees live smpp providers only. No predicate names a role.
+        `providers_smpp_credential_owner_select:SELECT:{acc_smpp_credential_owner}:((adapter_key = 'smpp'::text) AND (status = ANY (ARRAY['active'::provider_status, 'draining'::provider_status])) AND (deleted_at IS NULL)):null`,
       ]);
       const { rows: fns } = await h.admin.execute<{
         proname: string;
@@ -1212,7 +1216,7 @@ describe('Phase 2.1 provider and channel registry', () => {
       }
     });
 
-    it('no catalogue table can hold a credential, and provider_credentials does not exist', async () => {
+    it('no catalogue table can hold a credential; provider_credentials exists only as SMPP P1 (0071) shaped it', async () => {
       // Every Phase 2 provider table: the 2.1 catalogue, 2.3 health and circuit
       // policy, 2.4 configuration revision (D-2 hardening).
       const phase2Tables = [
@@ -1236,16 +1240,39 @@ describe('Phase 2.1 provider and channel registry', () => {
           /secret|password|passwd|token|credential|api_?key|private/,
         );
       }
-      const { rows: t } = await h.admin.execute<{ n: number }>(
-        sql`select count(*)::int n from information_schema.tables where table_name = 'provider_credentials'`,
+      // Narrow, reviewed exception (SMPP P1, migration 0071; ADR-017 amendment §2.5; pinned in
+      // credential-absence.architecture.spec.ts): provider_credentials exists once, in public,
+      // with exactly these columns. The envelope column holds sealed accpc2 envelopes only (a
+      // CHECK) and acc_app may write it but never read it back.
+      const { rows: t } = await h.admin.execute<{ table_schema: string; n: number }>(
+        sql`select table_schema, count(*)::int n from information_schema.tables where table_name = 'provider_credentials' group by table_schema`,
       );
-      expect(t[0]!.n).toBe(0);
-      // No provider credential store under any other name either; `api_keys`
-      // (the platform's own client credentials, Phase 1B.6.2) is the only match.
+      expect(t).toEqual([{ table_schema: 'public', n: 1 }]);
+      const { rows: cols } = await h.admin.execute<{ column_name: string }>(
+        sql`select column_name from information_schema.columns where table_schema = 'public' and table_name = 'provider_credentials' order by column_name`,
+      );
+      expect(cols.map((c) => c.column_name)).toEqual([
+        'created_at',
+        'created_by_user_id',
+        'envelope',
+        'id',
+        'kek_id',
+        'provider_id',
+        'retired_at',
+        'status',
+        'version',
+      ]);
+      const { rows: envelopeRead } = await h.admin.execute<{ app: boolean; dispatch: boolean }>(
+        sql`select has_column_privilege('acc_app', 'public.provider_credentials', 'envelope', 'SELECT') as app,
+                   has_column_privilege('acc_dispatch', 'public.provider_credentials', 'envelope', 'SELECT') as dispatch`,
+      );
+      expect(envelopeRead).toEqual([{ app: false, dispatch: false }]);
+      // No provider credential store under any other name; `api_keys` (the platform's own
+      // client credentials, Phase 1B.6.2) is the only other match.
       const { rows: named } = await h.admin.execute<{ table_name: string }>(
         sql`select table_name from information_schema.tables where table_schema = 'public' and table_name ~* '(credential|secret|password|token|api_?key)' order by table_name`,
       );
-      expect(named.map((r) => r.table_name)).toEqual(['api_keys']);
+      expect(named.map((r) => r.table_name)).toEqual(['api_keys', 'provider_credentials']);
     });
 
     it('the circuit policy (2.3) and configuration revision (2.4) cannot contain credential material: numbers and timestamps only, and their one text column is pinned to the literal platform', async () => {

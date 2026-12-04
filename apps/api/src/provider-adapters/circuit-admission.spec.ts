@@ -18,6 +18,23 @@ import {
 import { SimulatorAdapter } from './simulator.adapter';
 import { ProviderSubmissionExecutor } from './submission-executor';
 import type { SubmissionTimer } from './submission-timer';
+import { SmppAdapter } from './smpp/smpp.adapter';
+import { DISABLED_SMPP_RUNTIME } from './smpp/smpp-runtime';
+
+/**
+ * R-2 (03-Dec-2026): the SMPP adapter as a disabled deployment builds it (no profiles, a
+ * credential source that never resolves), so a test registry matches PROVIDER_ADAPTER_KEYS.
+ */
+const disabledSmppAdapter = (): SmppAdapter =>
+  new SmppAdapter({
+    providers: DISABLED_SMPP_RUNTIME.providers,
+    bindSecrets: DISABLED_SMPP_RUNTIME.bindSecrets,
+    receiptKeys: () => Promise.reject(new Error('no receipt keys in this test')),
+  });
+const withDisabledSmpp = (adapters: readonly GuardedProviderAdapter[]): GuardedProviderAdapter[] =>
+  adapters.some((a) => a.adapterKey === 'smpp')
+    ? [...adapters]
+    : [...adapters, disabledSmppAdapter()];
 
 /**
  * ADR-015 R-13 — the admission ledger, the permit an adapter consumes and the
@@ -141,11 +158,12 @@ describe('the ledger: one issuer, one redeemer (ADR-015 R-13)', () => {
   it('a second claimRedeemer() on a ledger throws — a second executor on the same ledger fails at construction', () => {
     const timer = new FixedTimer();
     const l = new CircuitAdmissions(timer);
-    new ProviderSubmissionExecutor(timer, l, [new SimulatorAdapter(timer)]);
+    new ProviderSubmissionExecutor(timer, l, withDisabledSmpp([new SimulatorAdapter(timer)]));
     expect(() => l.claimRedeemer()).toThrow('the redeemer is already claimed');
-    expect(() => new ProviderSubmissionExecutor(timer, l, [new SimulatorAdapter(timer)])).toThrow(
-      'the redeemer is already claimed',
-    );
+    expect(
+      () =>
+        new ProviderSubmissionExecutor(timer, l, withDisabledSmpp([new SimulatorAdapter(timer)])),
+    ).toThrow('the redeemer is already claimed');
   });
 
   it('ProviderStateStore claims the issuer when it is built, so nothing else can issue — nor a second store', () => {
@@ -370,5 +388,107 @@ describe('settling and recording: the result comes from the ledger, once', () =>
       ).rejects.toBeInstanceOf(CircuitAdmissionRequired);
     }
     expect(touched).toEqual([]);
+  });
+});
+
+// R-9 (03-Dec-2026): a local refusal before any adapter is chosen settles without a provider call.
+describe('refusing: a local rejection settles an admission no adapter was authorised for (R-9)', () => {
+  const refusal = (sub = submission()): ProviderSubmissionResult => ({
+    outcome: 'rejected',
+    submissionId: sub.submissionId,
+    correlationId: sub.correlationId,
+    failure: {
+      category: 'INVALID_RECIPIENT',
+      message: 'The recipient is not permitted for a real provider on this deployment',
+      retryable: false,
+      providerCode: null,
+      origin: 'local',
+    },
+    latencyMs: 0,
+  });
+
+  it('settles once, and the result is recordable exactly once', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const settled = l.redeemer.refuse(redemption, refusal());
+    expect(Object.isFrozen(settled.result)).toBe(true);
+    expect(() => l.redeemer.refuse(redemption, refusal())).toThrow(CircuitAdmissionRequired);
+    expect(l.issuer.takeForRecording(settled)).toMatchObject({
+      providerId: A,
+      result: refusal(),
+    });
+    expect(() => l.issuer.takeForRecording(settled)).toThrow('settled submission already recorded');
+  });
+
+  it('cannot refuse once an adapter has been authorised (a provider call may follow)', () => {
+    const l = ledger();
+    const { redemption } = permitted(l, new Recorder());
+    expect(() => l.redeemer.refuse(redemption, refusal())).toThrow(
+      'only an admission no adapter was authorised for can be refused',
+    );
+  });
+
+  it('cannot fabricate an acceptance or a provider-origin failure', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const local = refusal();
+    const providerOrigin = {
+      ...local,
+      ...(local.outcome === 'rejected'
+        ? { failure: { ...local.failure, origin: 'provider' as const } }
+        : {}),
+    } as ProviderSubmissionResult;
+    for (const result of [accepted(), providerOrigin]) {
+      expect(() => l.redeemer.refuse(redemption, result)).toThrow(
+        'a refusal must be a local rejection',
+      );
+    }
+    // Neither attempt consumed the redemption.
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
+  it('cannot settle with a result for another submission (review R9-F3)', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission('s-1'));
+    expect(() => l.redeemer.refuse(redemption, refusal(submission('s-2')))).toThrow(
+      'a refusal must answer the redeemed submission',
+    );
+    expect(() => l.redeemer.refuse(redemption, { ...refusal(), correlationId: 'other' })).toThrow(
+      'a refusal must answer the redeemed submission',
+    );
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
+  it('cannot settle with a category outside the contract or a caller-chosen retryability (review R9-F3)', () => {
+    const l = ledger();
+    const redemption = l.redeemer.redeem(l.issuer.issue(grant()), submission());
+    const base = refusal();
+    if (base.outcome !== 'rejected') throw new Error('fixture');
+    for (const failure of [
+      { ...base.failure, category: 'MADE_UP' },
+      { ...base.failure, retryable: true },
+    ]) {
+      expect(() =>
+        l.redeemer.refuse(redemption, { ...base, failure } as ProviderSubmissionResult),
+      ).toThrow('a refusal must carry a contract failure category');
+    }
+    expect(l.redeemer.refuse(redemption, refusal()).result.outcome).toBe('rejected');
+  });
+
+  it('a submission timeout that is not a finite positive number is refused when the ledger is built, so no adapter ever receives one (R8-F1/R8-F4)', () => {
+    for (const submissionTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+      expect(() => new CircuitAdmissions(new FixedTimer(), { submissionTimeoutMs })).toThrow(
+        'CircuitAdmissions: invalid submission timeout',
+      );
+    }
+  });
+
+  it("another ledger's redemption is refused", () => {
+    const one = ledger();
+    const two = ledger();
+    const redemption = one.redeemer.redeem(one.issuer.issue(grant()), submission());
+    expect(() => two.redeemer.refuse(redemption, refusal())).toThrow(
+      'not a redemption of this ledger',
+    );
   });
 });

@@ -304,6 +304,53 @@ export const envSchema = z.object({
     .max(SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS)
     .default(SMS_CONSTRAINTS.DEFAULT_MAX_SEGMENTS),
 
+  // --- Generic SMPP adapter (R-2, R-1, R-9; CTO authorisation 03-Dec-2026) ----
+  /**
+   * The vendor-neutral SMPP adapter. **Off by default.** Off, it has no profiles, opens no
+   * connection, and every SMPP submission is refused locally. On (non-production only), the
+   * profiles are read from `SMPP_PROFILE_FILE` and validated strictly at start-up (fail closed),
+   * and sessions start only on an instance that runs the dispatch worker.
+   */
+  SMPP_ADAPTER_ENABLED: booleanFromEnv.default(false),
+  /** Absolute path of the SMPP runtime configuration document (`runtime-config.ts`). */
+  SMPP_PROFILE_FILE: z
+    .string()
+    .trim()
+    .refine((v) => v.startsWith('/'), 'must be an absolute path')
+    .optional(),
+  /**
+   * R-1: the secrets reference of the provider credential key-encryption key. Provider
+   * credentials are stored only as sealed envelopes (`docs/PROVIDER_CREDENTIAL_SEALING.md`).
+   */
+  PROVIDER_CREDENTIAL_KEK_REF: secretRef.optional(),
+  /**
+   * R-1 rotation: optional previous KEK reference accepted alongside `PROVIDER_CREDENTIAL_KEK_REF`
+   * during zero-downtime key rotation (`accpc2.<kid>.*`).
+   */
+  PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF: secretRef.optional(),
+  /**
+   * R-1 trust-plane separation (QA pilot): optional absolute path to a dedicated root/mode-600
+   * key file holding KEK values outside `release.env` and `process.env`.
+   */
+  PROVIDER_CREDENTIAL_KEK_FILE: z
+    .string()
+    .trim()
+    .refine((v) => v.startsWith('/'), 'must be an absolute path')
+    .optional(),
+  /**
+   * R-9: the only recipients a real (non-simulator) provider may be asked to send to, as
+   * E.164 numbers, comma-separated, at most 10. Enforced by the submission executor for every
+   * non-simulator adapter: empty means no real send is permitted. Refused in production.
+   * Personal data: never logged; errors never quote an entry.
+   */
+  REAL_PROVIDER_PERMITTED_RECIPIENTS: commaSeparated
+    .refine(
+      (list) => list.every((n) => /^\+[1-9][0-9]{5,14}$/.test(n)),
+      'every entry must be an E.164 number with a leading +',
+    )
+    .refine((list) => list.length <= 10, 'at most 10 numbers')
+    .default([]),
+
   // --- Observability -------------------------------------------------------
   OTEL_ENABLED: booleanFromEnv.default(false),
   OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().default('http://localhost:4318'),
@@ -510,6 +557,65 @@ function journeyTriggerProcessingProblems(env: Env): string[] {
 }
 
 /**
+ * R-2 / R-1 / R-9 (CTO authorisation 03-Dec-2026): the generic SMPP adapter is a
+ * non-production pilot capability. Enabled, it needs its profile document, the provider
+ * credential key-encryption key and at least one permitted recipient; production refuses it
+ * (and the permitted-recipient list) until a separate go/no-go.
+ */
+export function smppAdapterProblems(env: Env): string[] {
+  const problems: string[] = [];
+  if (env.APP_ENV === 'production') {
+    if (env.SMPP_ADAPTER_ENABLED) {
+      problems.push(
+        'SMPP_ADAPTER_ENABLED=true is refused when APP_ENV=production: the SMPP adapter is a ' +
+          'QA pilot capability and production use needs a separate go/no-go',
+      );
+    }
+    if (env.REAL_PROVIDER_PERMITTED_RECIPIENTS.length > 0) {
+      problems.push(
+        'REAL_PROVIDER_PERMITTED_RECIPIENTS is a QA-only control and is refused when APP_ENV=production',
+      );
+    }
+    if (env.PROVIDER_CREDENTIAL_KEK_FILE) {
+      problems.push(
+        'PROVIDER_CREDENTIAL_KEK_FILE is a QA-only env-file control and is refused when APP_ENV=production',
+      );
+    }
+    return problems;
+  }
+  if (env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF && !env.PROVIDER_CREDENTIAL_KEK_REF) {
+    problems.push(
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF requires PROVIDER_CREDENTIAL_KEK_REF to be set',
+    );
+  }
+  if (
+    env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF &&
+    env.PROVIDER_CREDENTIAL_KEK_REF &&
+    env.PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF === env.PROVIDER_CREDENTIAL_KEK_REF
+  ) {
+    problems.push(
+      'PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF must differ from PROVIDER_CREDENTIAL_KEK_REF',
+    );
+  }
+  if (!env.SMPP_ADAPTER_ENABLED) return problems;
+  if (!env.SMPP_PROFILE_FILE) {
+    problems.push('SMPP_ADAPTER_ENABLED=true requires SMPP_PROFILE_FILE');
+  }
+  if (!env.PROVIDER_CREDENTIAL_KEK_REF) {
+    problems.push(
+      'SMPP_ADAPTER_ENABLED=true requires PROVIDER_CREDENTIAL_KEK_REF (sealed provider credentials)',
+    );
+  }
+  if (env.REAL_PROVIDER_PERMITTED_RECIPIENTS.length === 0) {
+    problems.push(
+      'SMPP_ADAPTER_ENABLED=true requires REAL_PROVIDER_PERMITTED_RECIPIENTS: a real provider ' +
+        'may send only to explicitly permitted numbers',
+    );
+  }
+  return problems;
+}
+
+/**
  * Release 1 (CTO decision G-1): `RELEASE_MESSAGING_DISABLED=true` contradicts any loop that
  * sends or executes outbound work, so the start is refused rather than one of them winning.
  */
@@ -585,6 +691,7 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     ...journeyTriggerProcessingProblems(parsed.data),
     ...campaignDispatchProblems(parsed.data),
     ...releaseMessagingProblems(parsed.data),
+    ...smppAdapterProblems(parsed.data),
   ];
   // Checked against the raw input, because after parsing a default is
   // indistinguishable from a choice: production must *state* how many proxy

@@ -121,6 +121,22 @@ export class AppConfigService {
     } as const;
   }
 
+  /** R-2 / R-1 / R-9: the generic SMPP adapter (off by default; non-production only). */
+  get smpp() {
+    return {
+      adapterEnabled: this.get('SMPP_ADAPTER_ENABLED'),
+      profileFile: this.get('SMPP_PROFILE_FILE'),
+      credentialKekRef: this.get('PROVIDER_CREDENTIAL_KEK_REF'),
+      previousCredentialKekRef: this.get('PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF'),
+      credentialKekFile: this.get('PROVIDER_CREDENTIAL_KEK_FILE'),
+    } as const;
+  }
+
+  /** R-9: the numbers a real (non-simulator) provider may send to. Personal data: never log. */
+  get realProviderPermittedRecipients(): readonly string[] {
+    return this.get('REAL_PROVIDER_PERMITTED_RECIPIENTS');
+  }
+
   get secrets() {
     return {
       backend: this.get('SECRETS_BACKEND'),

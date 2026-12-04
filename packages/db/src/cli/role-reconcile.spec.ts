@@ -1,9 +1,11 @@
 import type { Pool } from 'pg';
 
 import {
+  DefinerOwnerPostureRefused,
   REFERENCE_DATABASES,
   RoleReconcileRefused,
   planRoleReconcile,
+  reconcileDefinerOwnerRoles,
   reconcileRoles,
 } from './role-reconcile';
 
@@ -180,6 +182,63 @@ describe('reconcileRoles — alters only existing, allowlisted roles', () => {
     await expect(reconcileRoles(pool, [{ role: 'postgres', password: 'x' }])).rejects.toThrow(
       'unknown role',
     );
+    expect(statements).toEqual([]);
+  });
+});
+
+describe('reconcileDefinerOwnerRoles — SMPP P1 (0071): definer owners stay inert', () => {
+  const fakePool = (options: {
+    existing: string[];
+    memberships?: { member: string; role: string }[];
+  }) => {
+    const statements: string[] = [];
+    const pool = {
+      query: jest.fn(async (text: string) => {
+        statements.push(text);
+        if (text.startsWith('SELECT rolname FROM pg_roles'))
+          return { rows: options.existing.map((rolname) => ({ rolname })) };
+        if (text.includes('pg_auth_members')) return { rows: options.memberships ?? [] };
+        return { rows: [] };
+      }),
+    };
+    return { pool: pool as unknown as Pool, statements };
+  };
+
+  it('enforces NOLOGIN, no password and no attribute on the owner, and grants nothing', async () => {
+    const { pool, statements } = fakePool({ existing: ['acc_smpp_credential_owner'] });
+    await reconcileDefinerOwnerRoles(pool);
+    const alters = statements.filter((s) => s.startsWith('ALTER ROLE'));
+    expect(alters).toEqual([
+      'ALTER ROLE acc_smpp_credential_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL',
+    ]);
+    expect(statements.some((s) => /\bGRANT\b|\bCREATE\s+ROLE\b|\bLOGIN PASSWORD '/i.test(s))).toBe(
+      false,
+    );
+  });
+
+  it('refuses when any role is a member of the owner, naming the membership', async () => {
+    const { pool } = fakePool({
+      existing: ['acc_smpp_credential_owner'],
+      memberships: [{ member: 'acc_dispatch', role: 'acc_smpp_credential_owner' }],
+    });
+    const error = await reconcileDefinerOwnerRoles(pool).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(DefinerOwnerPostureRefused);
+    expect((error as DefinerOwnerPostureRefused).reasons).toEqual([
+      'acc_dispatch is a member of acc_smpp_credential_owner: a definer owner takes part in no membership',
+    ]);
+  });
+
+  it('refuses, altering nothing, when the owner role does not exist', async () => {
+    const { pool, statements } = fakePool({ existing: [] });
+    await expect(reconcileDefinerOwnerRoles(pool)).rejects.toThrow('definer-owner roles missing');
+    expect(statements.some((s) => s.startsWith('ALTER ROLE'))).toBe(false);
+  });
+
+  it('reconcileRoles can never give a definer owner LOGIN or a password', async () => {
+    const { pool, statements } = fakePool({ existing: ['acc_smpp_credential_owner'] });
+    await expect(
+      reconcileRoles(pool, [{ role: 'acc_smpp_credential_owner', password: 'x' }]),
+    ).rejects.toThrow('unknown role');
     expect(statements).toEqual([]);
   });
 });
