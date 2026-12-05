@@ -183,6 +183,11 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
   - `EXECUTE` is revoked from `acc_dispatch`.
   - Tests prove a genuine `acc_dispatch` login is refused (`42501`), and that the function behaves as before for `acc_smpp_session`.
   - `db:roles:reconcile` does not give it `LOGIN`: it is not in `ROLE_PASSWORD_VARIABLES`.
+  - **N-2 (review of `9bdb592`).** The role is created only if absent, so a pre-existing role kept whatever it had. 0072 now handles both cases:
+    - It refuses a pre-existing role that a non-superuser `CREATEROLE` runner cannot correct (`42501`). That covers a role holding `SUPERUSER`, `REPLICATION` or `BYPASSRLS` (§2.6.5), a role that is a member of another role, and a role that any other role holds with `INHERIT`, `SET` or `ADMIN`. The role running the migration is exempt, because of its unavoidable `CREATEROLE` `ADMIN` grant.
+    - It then restates `NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL` unconditionally, outside the creation block, before any grant. F-5 probe 2 shows a non-superuser runner can set exactly these clauses.
+    - Tests run the migration's own section 5 for both a new role and a pre-existing one.
+    - Not covered: table or column privileges granted to a pre-existing role out of band. The test-time check above only pins the role 0072 creates.
 - **P2 architecture (required; not implemented here).**
 
   | Aspect | Requirement |

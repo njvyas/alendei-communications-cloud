@@ -19,7 +19,9 @@
 --         (app_current_user_id()) for every non-bypass writer, and may not be NULL.
 -- 5. F-3  The bind lookup leaves acc_dispatch: EXECUTE moves to acc_smpp_session, a dedicated
 --         NOLOGIN principal reserved for the P2 session registry. P2 alone may give it LOGIN
---         (db:roles:reconcile), on a connection and in a process of its own.
+--         (db:roles:reconcile), on a connection and in a process of its own. Its attributes are
+--         restated even when the role already exists (N-2), and a pre-existing role whose unsafe
+--         posture a non-superuser runner cannot correct is refused.
 
 -- --- 1. F-6: DDL hardening ---------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.fn_providers_deleted_at_write_once() FROM PUBLIC;--> statement-breakpoint
@@ -178,6 +180,36 @@ BEGIN
   END IF;
 END
 $$;--> statement-breakpoint
+-- N-2: a role that already existed (created out of band, or left by an earlier attempt) must leave
+-- this migration with the same posture as a new one. SUPERUSER, REPLICATION and BYPASSRLS cannot be
+-- changed by a non-superuser CREATEROLE runner (F-5), so a role holding any of them is refused, not
+-- altered; so is one that belongs to another role, or that another role inherits, can SET ROLE to
+-- or administers (ADMIN lets a holder grant itself SET). The role running this migration is the one
+-- exception: a CREATEROLE runner holds ADMIN on every role it creates (F-5) and cannot drop it.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+              WHERE rolname = 'acc_smpp_session' AND (rolsuper OR rolreplication OR rolbypassrls)) THEN
+    RAISE EXCEPTION 'acc_smpp_session holds SUPERUSER, REPLICATION or BYPASSRLS; refusing to grant it the bind lookup'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles r ON r.oid = am.member
+              WHERE r.rolname = 'acc_smpp_session') THEN
+    RAISE EXCEPTION 'acc_smpp_session is a member of another role; refusing to grant it the bind lookup'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members am
+               JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+               JOIN pg_catalog.pg_roles m ON m.oid = am.member
+              WHERE r.rolname = 'acc_smpp_session' AND (am.inherit_option OR am.set_option OR am.admin_option)
+                AND m.rolname <> current_user) THEN
+    RAISE EXCEPTION 'another role inherits, can SET ROLE to or administers acc_smpp_session; refusing to grant it the bind lookup'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+END
+$$;--> statement-breakpoint
+-- Unconditional: the clauses a non-superuser CREATEROLE runner may set (F-5 probe 2).
+ALTER ROLE acc_smpp_session NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL;--> statement-breakpoint
 GRANT USAGE ON SCHEMA public TO acc_smpp_session;--> statement-breakpoint
 REVOKE EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) FROM acc_dispatch;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_smpp_session;

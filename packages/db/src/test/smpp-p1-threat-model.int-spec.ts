@@ -11,12 +11,16 @@
  *   off the smpp adapter, in both orders; no active credential remains on a deleted or non-smpp
  *   provider either way. Outside READ COMMITTED both sides are refused.
  * - F-3: acc_dispatch can no longer execute the bind lookup; acc_smpp_session (NOLOGIN) can.
+ * - N-2: the session principal gets the same posture whether 0072 creates it or finds it; a
+ *   pre-existing role a non-superuser runner cannot correct is refused.
  * - F-4: created_by_user_id must be the session's own user for every non-bypass writer.
  * - F-6: no PUBLIC EXECUTE on the two 0071 trigger functions; the definer owner has no password.
  *
  * Envelopes are syntactically valid placeholders: the database checks grammar, never cryptography.
  */
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import { Pool as PgPool, type Pool, type PoolClient } from 'pg';
 
@@ -718,6 +722,174 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
           { role: 'acc_smpp_session' },
         ),
       ).toEqual([]);
+    });
+  });
+
+  // ===========================================================================
+  // N-2: the migration's own section 5 text, run against a throwaway role name inside a rolled-back
+  // transaction. Roles are cluster-wide and the real acc_smpp_session holds grants in every clone,
+  // so it is neither dropped nor altered here; CREATE/ALTER ROLE and GRANT are transactional.
+  describe('N-2: acc_smpp_session posture whether new or pre-existing', () => {
+    const MIGRATION_TEXT = readFileSync(
+      resolve(__dirname, '../../migrations/0072_smpp_p1_threat_model_remediation.sql'),
+      'utf8',
+    );
+    const SECTION = MIGRATION_TEXT.slice(
+      MIGRATION_TEXT.indexOf('-- --- 5. F-3: the session-registry principal'),
+    );
+
+    /** Section 5 for `role`, then `check` — all rolled back. `prepare` plants the prior state. */
+    async function applySection<T>(
+      prepare: (c: PoolClient, role: string) => Promise<void>,
+      check: (c: PoolClient, role: string) => Promise<T>,
+    ): Promise<T> {
+      const role = `acc_n2_${randomBytes(4).toString('hex')}`;
+      const client = await admin.connect();
+      try {
+        await client.query('BEGIN');
+        await prepare(client, role);
+        for (const statement of SECTION.replaceAll('acc_smpp_session', role).split(
+          '--> statement-breakpoint',
+        )) {
+          if (statement.replace(/--.*$/gm, '').trim()) await client.query(statement);
+        }
+        return await check(client, role);
+      } catch (error) {
+        throw withConstraint(error);
+      } finally {
+        await client.query('ROLLBACK').catch(() => undefined);
+        client.release();
+      }
+    }
+    const posture = async (c: PoolClient, role: string) =>
+      (
+        await c.query(
+          `SELECT rolcanlogin, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolreplication,
+                  rolbypassrls, rolpassword IS NULL AS no_password,
+                  has_function_privilege(oid, 'public.app_smpp_bind_credential(uuid)', 'EXECUTE') AS can_bind
+             FROM pg_authid WHERE rolname = $1`,
+          [role],
+        )
+      ).rows;
+    const SAFE = {
+      rolcanlogin: false,
+      rolsuper: false,
+      rolinherit: false,
+      rolcreaterole: false,
+      rolcreatedb: false,
+      rolreplication: false,
+      rolbypassrls: false,
+      no_password: true,
+      can_bind: true,
+    };
+
+    it('the section text is the migration file: the unconditional ALTER ROLE follows the IF NOT EXISTS block', () => {
+      const create = SECTION.indexOf('CREATE ROLE acc_smpp_session');
+      const restate = SECTION.indexOf(
+        'ALTER ROLE acc_smpp_session NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL;',
+      );
+      expect(create).toBeGreaterThan(0);
+      expect(restate).toBeGreaterThan(SECTION.indexOf('END IF;', create));
+      expect(SECTION).toContain('GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid)');
+    });
+
+    it('a newly created role gets the safe posture and the bind lookup', async () => {
+      expect(
+        await applySection(
+          async () => undefined,
+          async (c, role) => posture(c, role),
+        ),
+      ).toEqual([SAFE]);
+    });
+
+    it('a pre-existing role with LOGIN, a password, CREATEDB, CREATEROLE and INHERIT is corrected', async () => {
+      // The unsafe starting state is proven by the control test below.
+      expect(
+        await applySection(
+          async (c, role) => {
+            await c.query(
+              `CREATE ROLE ${role} LOGIN CREATEDB CREATEROLE INHERIT PASSWORD '${randomBytes(16).toString('hex')}'`,
+            );
+          },
+          async (c, role) => posture(c, role),
+        ),
+      ).toEqual([SAFE]);
+    });
+
+    it('the planted unsafe state is real before the section runs (control)', async () => {
+      const role = `acc_n2_${randomBytes(4).toString('hex')}`;
+      const client = await admin.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `CREATE ROLE ${role} LOGIN CREATEDB CREATEROLE INHERIT PASSWORD '${randomBytes(16).toString('hex')}'`,
+        );
+        expect(await posture(client, role)).toEqual([
+          {
+            ...SAFE,
+            rolcanlogin: true,
+            rolinherit: true,
+            rolcreaterole: true,
+            rolcreatedb: true,
+            no_password: false,
+            can_bind: false,
+          },
+        ]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    });
+
+    it.each(['SUPERUSER', 'REPLICATION', 'BYPASSRLS'])(
+      'a pre-existing role holding %s is refused, not altered (a non-superuser runner could not reset it)',
+      async (attribute) => {
+        await expect(
+          applySection(
+            async (c, role) => {
+              await c.query(`CREATE ROLE ${role} NOLOGIN ${attribute}`);
+            },
+            async () => 'granted',
+          ),
+        ).rejects.toMatchObject({
+          code: '42501',
+          message: expect.stringContaining('holds SUPERUSER, REPLICATION or BYPASSRLS'),
+        });
+      },
+    );
+
+    it('a pre-existing role that is a member of another role is refused', async () => {
+      await expect(
+        applySection(
+          async (c, role) => {
+            await c.query(`CREATE ROLE ${role} NOLOGIN`);
+            await c.query(`GRANT acc_app TO ${role}`);
+          },
+          async () => 'granted',
+        ),
+      ).rejects.toMatchObject({
+        code: '42501',
+        message: expect.stringContaining('is a member of another role'),
+      });
+    });
+
+    it.each([
+      ['INHERIT TRUE, SET FALSE', 'inherits'],
+      ['INHERIT FALSE, SET TRUE', 'can SET ROLE'],
+      ['ADMIN TRUE, INHERIT FALSE, SET FALSE', 'administers'],
+    ])('a pre-existing role that acc_dispatch holds WITH %s is refused (%s)', async (options) => {
+      await expect(
+        applySection(
+          async (c, role) => {
+            await c.query(`CREATE ROLE ${role} NOLOGIN`);
+            await c.query(`GRANT ${role} TO acc_dispatch WITH ${options}`);
+          },
+          async () => 'granted',
+        ),
+      ).rejects.toMatchObject({
+        code: '42501',
+        message: expect.stringContaining('another role inherits, can SET ROLE to or administers'),
+      });
     });
   });
 

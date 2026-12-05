@@ -630,6 +630,22 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       /CREATE ROLE acc_smpp_session NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;/,
     );
     expect(sql).toMatch(/^ALTER ROLE acc_smpp_credential_owner PASSWORD NULL;/m);
+    // N-2: the session principal's attributes are restated outside the IF NOT EXISTS block, after
+    // the refusal of a pre-existing role a non-superuser runner cannot correct, and with no
+    // superuser-only clause (F-5). These are the only two ALTER ROLE statements.
+    expect([...sql.matchAll(/^ALTER ROLE [^;]*;/gm)].map((m) => m[0])).toEqual([
+      'ALTER ROLE acc_smpp_credential_owner PASSWORD NULL;',
+      'ALTER ROLE acc_smpp_session NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL;',
+    ]);
+    const refusal = sql.indexOf('acc_smpp_session holds SUPERUSER, REPLICATION or BYPASSRLS');
+    const restate = sql.indexOf('ALTER ROLE acc_smpp_session NOLOGIN');
+    expect(sql.indexOf('CREATE ROLE acc_smpp_session')).toBeLessThan(refusal);
+    expect(refusal).toBeLessThan(restate);
+    expect(restate).toBeLessThan(
+      sql.indexOf('GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential'),
+    );
+    expect(sql).toContain('is a member of another role');
+    expect(sql).toContain('another role inherits, can SET ROLE to or administers acc_smpp_session');
     expect(sql).not.toMatch(/\bLOGIN\b(?<!NOLOGIN)/);
     expect([...sql.matchAll(/\bGRANT\s+acc_\w+\s+TO\b/gi)]).toEqual([]);
   });
