@@ -39,7 +39,7 @@
 
 ### 2.2 Database Principal Isolation (`M2-AR-1`)
 - **`acc_app`:** Permitted to insert/rotate/revoke `provider_credentials` rows exclusively inside `SecretsModule` / authorized platform service calls (`app_has_platform_scope()`), returning **only non-secret masked status** (`{ configured, version, kekId, updatedAt }`) to controllers and UI (`CR-3`, `CR-7`).
-- **`acc_dispatch`, corrected by P0-REV-02.** Two separate paths, which must not be merged:
+- **`acc_dispatch`, corrected by P0-REV-02, and again by threat-model finding F-3 (migration `0072`, §2.6.3).** Since 0072, path 1 below belongs to the separate session-registry principal `acc_smpp_session`, and `acc_dispatch` holds no EXECUTE on the lookup. Read "`acc_dispatch`" in path 1 as "`acc_smpp_session`". Two separate paths, which must not be merged:
   1. **Worker credential lookup (session start-up, rebind and reconciliation only).**
      - `acc_dispatch` has **no table privilege** on `provider_credentials`.
      - It reads an envelope only through one function, `app_smpp_bind_credential(p_provider_id uuid) RETURNS TABLE (version int, kek_id text, envelope text)`:
@@ -143,6 +143,97 @@ Implemented on `feat/smpp-p1-credential-storage` from baseline `44ed9a2f2f160391
    | DBSEC-6 | Low | Fixed: every store method checks the provider id (a lower-case UUID) before any SQL. The bind value is checked before any SQL. `openStoredProviderCredential` refuses a row whose `kekId` is not the envelope's `kid`. |
    | DBSEC-7 | Info | Fixed in P1 (no longer deferred to P3): the `AFTER UPDATE` trigger `trg_providers_revoke_credentials` revokes the active credential in the same statement when a provider is soft-deleted or leaves the `smpp` adapter. It is `SECURITY DEFINER`, so revocation does not depend on the writer holding `providers.credentials.manage`. Tests cover a rollback that keeps the credential, a deleter with `providers.manage` only, and the adapter change; disabling or renaming alone revokes nothing. Additional fix found during this work: soft deletion now requires `providers.manage`. Before this, a `providers.test_send` holder could set `deleted_at`, because it passes the 0022 observation UPDATE policy and the 0022/0036 state guard did not cover `deleted_at`. Combined with this trigger, that would have let the holder revoke the credential. (`acc_dispatch` has no UPDATE on `deleted_at`. Holders of platform scope only match no UPDATE policy.) |
    | DBSEC-8 | Medium | Fixed: added negative tests (DB and API integration, and unit). Several cases it listed were already covered: no `DELETE`, no envelope `UPDATE`, `acc_dispatch` without privilege, and the four `reconcileDefinerOwnerRoles` unit tests in `role-reconcile.spec.ts`, which were outside the review package. |
+
+### 2.6 Threat-Model Remediation Record (migration `0072_smpp_p1_threat_model_remediation.sql`, 05 December 2026)
+
+Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, from base `30c485f`. Migration 0071 is unchanged: every correction is a forward change in 0072. Nothing is enabled. No provider becomes active, no session starts, no route is added, and no principal receives `LOGIN`.
+
+#### 2.6.1 F-1: configuration revision and notification for credential-only custodians
+- **Defect.** 0024's `fn_provider_configuration_changed()` is `SECURITY INVOKER`. Its `UPDATE` of `provider_configuration_revision` passes RLS only with `providers.manage`. A custodian holding only `providers.credentials.manage` therefore wrote a credential without bumping the revision or sending `pg_notify`, so workers would not learn of a rotation or revocation until reconciliation.
+- **Fix.**
+  - A dedicated `SECURITY DEFINER` trigger function, `fn_provider_credentials_configuration_changed()`, performs the same `+1` and the same `pg_notify('acc_provider_configuration', revision)`, and nothing else.
+    - `search_path = pg_catalog, pg_temp`; no argument; no credential column read; `REVOKE ALL … FROM PUBLIC`.
+  - It is attached to `provider_credentials` as two `AFTER … FOR EACH STATEMENT` triggers with a `NEW TABLE` transition table, one for `INSERT` and one for `UPDATE`. It bumps only when the statement actually changed a row, so a write that RLS filtered away announces nothing.
+  - The 0071 invoker trigger on `provider_credentials` is dropped. Other tables keep 0024's invoker trigger.
+  - `providers.manage` is not granted to custodians, and no RLS policy on `provider_configuration_revision` is widened. An `UPDATE` policy for custodians was rejected because it would let a custodian set an arbitrary revision, for example near the `bigint` limit.
+  - The definer is owned by the migration runner, as `fn_providers_revoke_credentials` (DBSEC-7) is; see §2.6.5.
+
+#### 2.6.2 F-2: provider/credential concurrency
+- **Defect** (reproduced on 0071). The live-smpp guard reads `providers` without serialisation, and the DBSEC-7 revocation only sees committed rows. A credential insert racing a soft deletion, or a move off `smpp`, left an **active credential on a deleted or non-smpp provider**. This happened in all four interleavings (insert first or change first; deletion or adapter change).
+- **Fix.** The ADR-014 D29 pattern (0033), with a new two-`int4` advisory-lock class `PROVIDER_CHILD_LOCK_CLASS = 482019312` (`@acc/db`), keyed by `hashtext(provider_id)`:
+  - **Provider side (exclusive).** `BEFORE UPDATE OF deleted_at, adapter_key ON providers`, only on soft deletion or a move off `smpp`. The lock is held to commit, so the DBSEC-7 `AFTER` revocation runs after any in-flight child write has committed, with a fresh snapshot that sees it.
+  - **Child side (shared).** Taken on credential `INSERT` and on profile `INSERT`/`UPDATE`, by triggers named `…_0_serialize` so they fire before the live-smpp guard. The guard's read is a new statement, so it sees a deletion it waited for. Child writes never wait for each other.
+  - **Rotation.** `ProviderCredentialStore.rotate` takes the shared key itself before its first row lock (the retire). This keeps the lock order compatible with the deletion side (provider row → key → credential rows), so there is no deadlock.
+  - **Status updates.** Credential status `UPDATE`s (retire and revoke) take no advisory lock. They can only move a row away from `active`, so they cannot strand one. Locking them would invert the lock order against the revocation.
+  - **Isolation.** Both sides refuse anything other than `READ COMMITTED` (`invalid_transaction_state`). Under `REPEATABLE READ` or `SERIALIZABLE`, the snapshot predates the wait.
+  - **Least privilege.** Advisory locks need no table privilege, so a credential-only custodian takes part without new grants.
+- **Proof.** `packages/db/src/test/smpp-p1-threat-model.int-spec.ts` covers:
+  - both orders against both provider changes, with the blocked side observed in `pg_stat_activity` (wait event `advisory`);
+  - profile insert and update races;
+  - the no-deadlock status update (it waits on the row, not the key);
+  - the isolation refusals.
+
+  `apps/api/test/smpp-p1-credential-store.int-spec.ts` repeats both orders through the real `rotate`.
+
+#### 2.6.3 F-3: session-registry credential isolation
+- **Defect.** 0071 granted `EXECUTE` on `app_smpp_bind_credential(uuid)` to `acc_dispatch`. `acc_dispatch` is the per-message dispatch principal, so any code running as it could fetch the envelope of every live smpp provider on the platform.
+- **Enforced in P1 (0072).**
+  - The new cluster role `acc_smpp_session` (`DB_ROLES.SMPP_SESSION`) is created `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL`.
+  - It receives `USAGE ON SCHEMA public` and `EXECUTE` on `app_smpp_bind_credential(uuid)`, and nothing else: no table privilege, no policy and no membership.
+  - `EXECUTE` is revoked from `acc_dispatch`.
+  - Tests prove a genuine `acc_dispatch` login is refused (`42501`), and that the function behaves as before for `acc_smpp_session`.
+  - `db:roles:reconcile` does not give it `LOGIN`: it is not in `ROLE_PASSWORD_VARIABLES`.
+- **P2 architecture (required; not implemented here).**
+
+  | Aspect | Requirement |
+  |---|---|
+  | Principal ownership | `acc_smpp_session` is owned by the platform's database administration (created by migration, `LOGIN` only via `db:roles:reconcile`). Its only capability is the bind lookup. The function stays owned by `acc_smpp_credential_owner` (NOLOGIN, no members). |
+  | Grants | `EXECUTE` on `app_smpp_bind_credential(uuid)` only. Any P2 profile read for the session registry gets its own reviewed column grant and policy. It never receives `providers.*` writes, message tables, claim functions or `acc_dispatch` membership, and `acc_dispatch` never receives it. |
+  | Connection | A dedicated pool with its own credential (`DATABASE_SMPP_SESSION_PASSWORD`, added in P2), used only by the session registry. It is never shared with the dispatcher's claim/settle pool, and never derived from `DATABASE_URL`. |
+  | Process / KEK custody | The Plane B KEK (`PROVIDER_CREDENTIAL_KEK_REF`/`_PREVIOUS_REF`) is configured only for the session-registry process. A process that runs per-message dispatch holds neither the `acc_smpp_session` credential nor the KEK. Opened credentials live only inside `ResolvedCredential` in that process, and are never logged, cached across rotation notices, or passed to dispatch code. |
+  | Trust boundary | Dispatch → session registry is a one-way "use session for provider X" request. No credential, envelope or KEK crosses it. A compromised dispatcher can at most ask for submission on an existing session under ADR-014 claim fencing, and cannot extract a bind secret. |
+- **P2 gate.** Finding F-3 is closed at the database level. P2 must not ship until:
+  - the separate connection, process placement and KEK custody above are implemented;
+  - an architecture test pins that no dispatch module imports the session pool or the KEK reference;
+  - the ADR-014 threat-model re-review accepts them.
+
+#### 2.6.4 F-4: creator attribution
+- **Fix.** `fn_provider_credentials_guard` (replaced in 0072, otherwise identical) refuses an `INSERT` whose `created_by_user_id` is NULL or differs from `app_current_user_id()` (`provider_credentials_created_by_self`). This applies to every session for which `app_session_bypasses_rls()` is false.
+- **Bypass exception.** A bypass session (superuser, `BYPASSRLS`, or a member of the schema owner: the operator and test-fixture path, already outside RLS) may leave the creator NULL. This exception is tested explicitly.
+- **Immutability.** The attribution remains immutable (0071).
+- **Store.** `ProviderCredentialStore.rotate(…, actorUserId: string)` no longer accepts `null`. A missing or malformed actor is refused with `actor_required` before any SQL; a mismatched one is refused by the database (`write_refused`).
+- **Dual control.** The attribution the dual-control rule (§2.3.3) relies on can no longer be forged or omitted by an application writer, so the rule's semantics are preserved.
+
+#### 2.6.5 F-5: managed PostgreSQL role posture (deployment gate, unresolved)
+Verified on a disposable PostgreSQL 17.11 instance, with a non-superuser `LOGIN CREATEROLE CREATEDB` runner (the shape of a managed service's administrative role), on 05 December 2026:
+
+| Statement / check | Result for a non-superuser `CREATEROLE` runner |
+|---|---|
+| `CREATE ROLE acc_smpp_credential_owner NOLOGIN …` | Succeeds. The runner is granted `ADMIN OPTION` on the new role (`inherit=false, set=false`, grantor = bootstrap superuser). This is PostgreSQL 16+ behaviour. |
+| 0071 `ALTER ROLE … NOSUPERUSER … NOREPLICATION NOBYPASSRLS` | **Fails.** Only a role with SUPERUSER, REPLICATION or BYPASSRLS may name those attributes, even to restate their current value. `reconcileDefinerOwnerRoles` issues the same clauses and fails the same way. |
+| `ALTER FUNCTION … OWNER TO acc_smpp_credential_owner` | **Fails** ("must be able to SET ROLE"). After the runner grants itself `SET` (it holds ADMIN), it **still fails**: the new owner needs `CREATE` on schema `public`. |
+| Removing the runner's own ADMIN membership | **Not possible for the runner.** The grant's grantor is the bootstrap superuser. Only a superuser removed it in the probe. |
+| `reconcileDefinerOwnerRoles` membership check | Would refuse (`DefinerOwnerPostureRefused`) because of the runner's ADMIN membership, which persists. With ADMIN alone the runner cannot `SET ROLE`, but it can grant itself `SET` at any time. |
+
+**Conclusion.**
+- The P1 definer-owner posture (no member of any kind) is **unattainable on a service that gives the customer no superuser**. This matches DBSEC-3 and is now evidenced.
+- The role checks were **not weakened**, and `DefinerOwnerPostureRefused` is not bypassed.
+- 0072 hardens the owner with `ALTER ROLE … PASSWORD NULL` only, so it adds no superuser-only clause of its own.
+- **The target managed PostgreSQL service has not been confirmed. This is a hard pre-deployment gate for any environment whose migration runner is not a superuser.**
+- Options for the owner's decision, none implemented:
+  - (a) Run migrations and `db:roles:reconcile` as a superuser in every environment, including a self-managed or superuser-capable service.
+  - (b) A reviewed posture change that accepts exactly one ADMIN-only membership held by the designated administrative role (`set=false, inherit=false`), with a monitored invariant and a break-glass procedure. This is a weakening, and needs explicit approval.
+  - (c) Replace definer ownership with a design that needs no dedicated owner role. This needs a new review.
+
+#### 2.6.6 F-6: DDL hardening
+- `REVOKE ALL … FROM PUBLIC` on `fn_providers_deleted_at_write_once()` and `fn_provider_smpp_profiles_guard()`, the two 0071 trigger functions that kept the default PUBLIC `EXECUTE`. A test pins that none of the eight 0071/0072 trigger functions is executable by PUBLIC, `acc_app`, `acc_dispatch` or `acc_smpp_session`.
+- `ALTER ROLE acc_smpp_credential_owner PASSWORD NULL`. `acc_smpp_session` is created `PASSWORD NULL`. `db:roles:reconcile` already enforced this at runtime.
+
+#### 2.6.7 Safeguards preserved
+- Release 1 no-send and no-resend behaviour is unchanged. No adapter, route, worker or session is registered.
+- No plaintext credential reaches the database, API, logs, audit or UI.
+- The envelope AAD (`pg:provider/<id>/v<version>`) and cross-provider isolation are unchanged and still tested.
+- No shared database or shared cluster role was changed. All runs used disposable PostgreSQL containers.
 
 ---
 

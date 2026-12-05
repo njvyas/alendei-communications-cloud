@@ -1894,6 +1894,9 @@ describe('Phase 2.3 provider health and circuit breaker', () => {
         // Phase 5.0 (0044): the ingress-key resolver (design spec Rev 2 §C.1(5), §E.2) — hash in,
         // provider facts out; EXECUTE for acc_delivery only (pinned in phase5_0-delivery-schema).
         'app_webhook_provider_resolve',
+        // SMPP P1 remediation (0072, F-1): a trigger function with a fixed body. A credential
+        // statement that changed a row bumps and announces the configuration revision.
+        'fn_provider_credentials_configuration_changed',
         // SMPP P1 (0071, DBSEC-7): a trigger function with a fixed body. A provider's deletion, or
         // its move off smpp, revokes the provider's active credential whatever the writer may write.
         'fn_providers_revoke_credentials',
@@ -1905,6 +1908,8 @@ describe('Phase 2.3 provider health and circuit breaker', () => {
         'trg_provider_health_append_only',
         'trg_provider_health_no_truncate',
         // Phase 2.4 (migration 0024): the configuration revision's change triggers.
+        // SMPP P1 remediation (0072, F-2): deletion or leaving smpp takes the provider child lock.
+        'trg_providers_child_serialize',
         'trg_providers_configuration_inserted_deleted',
         'trg_providers_configuration_updated',
         // SMPP P1 (migration 0071): providers.deleted_at is set once (an invoker function).

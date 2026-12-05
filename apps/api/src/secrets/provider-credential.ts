@@ -57,6 +57,8 @@ export const PROVIDER_CREDENTIAL_ERROR_CODES = [
   'value_invalid',
   'version_conflict',
   'write_refused',
+  // SMPP P1 threat-model remediation (0072, F-4): a write is attributed to a named user.
+  'actor_required',
 ] as const;
 export type ProviderCredentialErrorCode = (typeof PROVIDER_CREDENTIAL_ERROR_CODES)[number];
 
@@ -72,6 +74,7 @@ const MESSAGES: Readonly<Record<ProviderCredentialErrorCode, string>> = {
   value_invalid: 'The provider bind credential must be 1 to 8 printable ASCII characters',
   version_conflict: 'The provider credential changed concurrently; retry',
   write_refused: 'The provider credential could not be stored',
+  actor_required: 'The provider credential write must name the acting user',
 };
 
 /** A redacted failure: a fixed code and message, never the reference or the value (M2-AR-2). */

@@ -5,9 +5,10 @@
  * - provider_credentials stores fixed-length accpc2 envelopes only; rows only move forward.
  * - acc_app writes envelopes at platform scope with providers.credentials.manage and can never
  *   read one back (no SELECT on the envelope column, so no RETURNING either).
- * - acc_dispatch holds no table privilege; it reaches an envelope only through
+ * - No application principal holds a table privilege on the envelope; it is reached only through
  *   app_smpp_bind_credential(uuid), a SECURITY DEFINER function owned by the dedicated NOLOGIN
- *   role acc_smpp_credential_owner, with a fixed search_path, executable by acc_dispatch alone,
+ *   role acc_smpp_credential_owner, with a fixed search_path, executable by acc_smpp_session
+ *   alone (0071 granted it to acc_dispatch; 0072 moved it, threat-model finding F-3),
  *   returning the active envelope of a live (active or draining), non-deleted smpp provider and
  *   nothing in any other case.
  * - The lookup is separate from claim fencing: it takes no claim or message and reads no
@@ -105,11 +106,16 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
     );
   }
 
-  /** The lookup, called exactly as the worker would: as acc_dispatch. */
+  /**
+   * The lookup as the P2 session registry will call it: as acc_smpp_session (0072, F-3). That
+   * principal is NOLOGIN until P2, so it is assumed with SET LOCAL ROLE from the superuser
+   * session; the function runs as its owner either way, and no owner check reads session_user.
+   */
   const lookup = (providerId: string | null) =>
     tx(
-      dispatch,
+      admin,
       async (c) => (await c.query(`SELECT * FROM app_smpp_bind_credential($1)`, [providerId])).rows,
+      { role: 'acc_smpp_session' },
     );
 
   beforeAll(async () => {
@@ -309,10 +315,10 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
       expect(src).not.toMatch(/claim|message|attempt|dispatch/i);
     });
 
-    it('EXECUTE: acc_dispatch only — not PUBLIC, acc_app or any other principal', async () => {
+    it('EXECUTE: acc_smpp_session only — not PUBLIC, acc_dispatch, acc_app or any other principal (0072, F-3)', async () => {
       const rows = await q<{ grantee: string; can: boolean }>(
         `SELECT g AS grantee, has_function_privilege(g, $1::regprocedure, 'EXECUTE') AS can
-           FROM unnest(ARRAY['public', 'acc_app', 'acc_auth', 'acc_relay', 'acc_dispatch', 'acc_delivery', 'acc_journey', 'acc_campaign']) g
+           FROM unnest(ARRAY['public', 'acc_app', 'acc_auth', 'acc_relay', 'acc_dispatch', 'acc_delivery', 'acc_journey', 'acc_campaign', 'acc_smpp_session']) g
           ORDER BY g`,
         [FN],
       );
@@ -321,9 +327,10 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
         'acc_auth:false',
         'acc_campaign:false',
         'acc_delivery:false',
-        'acc_dispatch:true',
+        'acc_dispatch:false',
         'acc_journey:false',
         'acc_relay:false',
+        'acc_smpp_session:true',
         'public:false',
       ]);
       const acl = await q<{ grantee: string }>(
@@ -331,7 +338,11 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
            FROM pg_proc p, aclexplode(p.proacl) a WHERE p.oid = $1::regprocedure ORDER BY 1`,
         [FN],
       );
-      expect(acl.map((r) => r.grantee)).toEqual(['acc_dispatch', OWNER]);
+      expect(acl.map((r) => r.grantee)).toEqual([OWNER, 'acc_smpp_session']);
+      // A genuine acc_dispatch login is refused outright.
+      await expect(
+        dispatch.query(`SELECT * FROM app_smpp_bind_credential($1)`, [null]),
+      ).rejects.toMatchObject({ code: '42501' });
     });
   });
 
@@ -398,7 +409,7 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
   });
 
   // ===========================================================================
-  describe('app_smpp_bind_credential, called as acc_dispatch', () => {
+  describe('app_smpp_bind_credential, called as acc_smpp_session (0072, F-3)', () => {
     it('returns exactly the active envelope of an active or draining smpp provider', async () => {
       const active = await provider('active');
       await credential(active, 1);
@@ -495,12 +506,12 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
             ).rows,
           };
         },
-        { role: 'acc_dispatch' },
+        { role: 'acc_smpp_session' },
       );
       expect(rows).toEqual({ disabled: [], live: [{ version: 1, kek_id: 'k2026-12' }] });
     });
 
-    it('acc_dispatch cannot read the table directly, cannot become the owner, and changes nothing through the lookup', async () => {
+    it('acc_dispatch cannot read the table directly or become the owner; the lookup changes nothing', async () => {
       await expect(
         tx(admin, (c) => c.query(`SELECT envelope FROM provider_credentials LIMIT 1`), {
           role: 'acc_dispatch',
@@ -653,13 +664,16 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
 
   // ===========================================================================
   describe('acc_app row-level security on provider_credentials', () => {
+    // Each write names its own session user as the creator (0072, F-4), so what refuses it here
+    // is RLS or the live-smpp guard, the layers under test; F-4 itself is pinned in
+    // smpp-p1-threat-model.int-spec.ts.
     const write = (userId: string | undefined, providerId: string, returning = 'version') =>
       tx(
         app,
         (c) =>
           c.query(
-            `INSERT INTO provider_credentials (provider_id, version, kek_id, envelope) VALUES ($1, 1, 'k2026-12', $2) RETURNING ${returning}`,
-            [providerId, envelopeFor('k2026-12')],
+            `INSERT INTO provider_credentials (provider_id, version, kek_id, envelope, created_by_user_id) VALUES ($1, 1, 'k2026-12', $2, $3) RETURNING ${returning}`,
+            [providerId, envelopeFor('k2026-12'), userId ?? null],
           ),
         { userId },
       );
@@ -675,7 +689,10 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
       await expect(write(platformSupport, id)).rejects.toThrow(
         /row-level security|live smpp provider/,
       );
-      await expect(write(undefined, id)).rejects.toThrow(/row-level security|live smpp provider/);
+      // With no user there is no self to name: the attribution check (0072, F-4) refuses first.
+      await expect(write(undefined, id)).rejects.toThrow(
+        /row-level security|live smpp provider|provider_credentials_created_by_self/,
+      );
     });
 
     it('masked status is readable at platform scope and invisible without it', async () => {
@@ -1167,11 +1184,12 @@ describe('SMPP P1 (migration 0071): stored provider bind credentials', () => {
         const other = await provider('disabled');
         // Either refusal is the invariant. The invoker live-smpp guard (a BEFORE trigger) runs
         // before the RLS WITH CHECK and already cannot see the provider under the tenant's RLS.
+        // Self-attributed (0072, F-4), so the refusal comes from RLS or the live-smpp guard.
         await expect(
           asTenantUser((c) =>
             c.query(
-              `INSERT INTO provider_credentials (provider_id, version, kek_id, envelope) VALUES ($1, 1, 'k2026-12', $2)`,
-              [other, envelopeFor('k2026-12')],
+              `INSERT INTO provider_credentials (provider_id, version, kek_id, envelope, created_by_user_id) VALUES ($1, 1, 'k2026-12', $2, $3)`,
+              [other, envelopeFor('k2026-12'), tenant.userId],
             ),
           ),
         ).rejects.toThrow(/row-level security|live smpp provider/);

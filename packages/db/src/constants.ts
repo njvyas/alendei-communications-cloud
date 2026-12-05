@@ -15,6 +15,13 @@ export const DB_ROLES = {
    * binds it to one claimed execution with a live lease.
    */
   JOURNEY: 'acc_journey',
+  /**
+   * SMPP session registry principal (migration 0072, threat-model finding F-3; ADR-017 amendment
+   * §2.6.3). Created NOLOGIN with EXECUTE on `app_smpp_bind_credential(uuid)` only: the bind
+   * lookup moved here from `acc_dispatch`, so per-message dispatch can read no envelope. Only the
+   * P2 session registry may log in as it, on a connection and in a process of its own.
+   */
+  SMPP_SESSION: 'acc_smpp_session',
 } as const;
 
 /**
@@ -148,6 +155,20 @@ export const ORG_LIFECYCLE_LOCK_CLASS = 482_019_310;
  * create each month exactly once. The migration hard-codes the same value.
  */
 export const LEDGER_PARTITION_LOCK_CLASS = 482_019_311;
+
+/**
+ * The advisory-lock class serialising a provider's soft deletion, or its move off the `smpp`
+ * adapter, against writes of its stored credentials and SMPP profile (migration `0072`,
+ * threat-model finding F-2; the ADR-014 D29 pattern of `ORG_LIFECYCLE_LOCK_CLASS`).
+ *
+ * Two-int4 form, one key per provider: `hashtext(provider_id::text)`.
+ * `pg_advisory_xact_lock(PROVIDER_CHILD_LOCK_CLASS, key)` — exclusive, by the `providers` trigger;
+ * `pg_advisory_xact_lock_shared(PROVIDER_CHILD_LOCK_CLASS, key)` — shared, by the credential-insert
+ * and profile triggers and, before its first write, by `ProviderCredentialStore.rotate`.
+ * Advisory locks need no table privilege, so a credential-only custodian takes part. The
+ * migration hard-codes the same value.
+ */
+export const PROVIDER_CHILD_LOCK_CLASS = 482_019_312;
 
 /**
  * The session-level advisory-lock key serialising every schema migration and

@@ -6,7 +6,13 @@
  *
  * - `rotate` writes as `acc_app` in a platform administrator's transaction and returns only the
  *   masked status; the stored envelope never equals or contains the value.
- * - `openForBind` reads as a genuine `acc_dispatch` login, through `app_smpp_bind_credential`.
+ * - `openForBind` reads as `acc_smpp_session`, the P2 session registry's principal, through
+ *   `app_smpp_bind_credential` (migration 0072, finding F-3). It is NOLOGIN until P2, so the suite
+ *   assumes it with SET LOCAL ROLE from the superuser session; the function's own checks run as
+ *   its owner either way. A genuine `acc_dispatch` login is refused EXECUTE.
+ * - Threat-model remediation (0072): a credential-only custodian's rotation bumps and announces
+ *   the configuration revision (F-1); rotation is serialised against provider deletion (F-2);
+ *   every write names the acting user (F-4).
  * - AAD isolation: an envelope copied to another provider, or replayed under another version,
  *   fails authentication (`unseal_failed`), because the reference `pg:provider/<id>/v<version>`
  *   is rebuilt from the provider asked for and the row's version.
@@ -96,8 +102,12 @@ describe('SMPP P1: ProviderCredentialStore against the database (AAD binding, KE
     value: string,
     user = platformAdmin,
   ) => inTx(appPool, (c) => store.rotate(c, id, value, user), user);
+  /** The bind lookup as the session registry's principal (NOLOGIN until P2: SET LOCAL ROLE). */
   const open = (store: ProviderCredentialStore, id: string) =>
-    inTx(dispatchPool, (c) => store.openForBind(c, id));
+    inTx(adminPool, async (c) => {
+      await c.query('SET LOCAL ROLE acc_smpp_session');
+      return store.openForBind(c, id);
+    });
   const stored = async (id: string) =>
     (
       await adminPool.query<{ version: number; kek_id: string; envelope: string; status: string }>(
@@ -260,7 +270,8 @@ describe('SMPP P1: ProviderCredentialStore against the database (AAD binding, KE
     const store = new ProviderCredentialStore(kekPort, onlyNew);
     const id = await provider();
     const value = freshValue();
-    const failure = await inTx(appPool, (c) => store.rotate(c, id, value, null)).catch(
+    // No user in the transaction context: RLS (and the attribution check) refuse the write.
+    const failure = await inTx(appPool, (c) => store.rotate(c, id, value, platformAdmin)).catch(
       (e: unknown) => e,
     );
     expect(failure).toBeInstanceOf(ProviderCredentialError);
@@ -440,5 +451,244 @@ describe('SMPP P1: ProviderCredentialStore against the database (AAD binding, KE
       );
       await expect(open(store, id)).rejects.toMatchObject({ code: 'unseal_failed' });
     }
+  });
+
+  // --- threat-model remediation (migration 0072: F-1, F-2, F-3, F-4) ----------------------------
+  describe('threat-model remediation (0072)', () => {
+    let custodian: string;
+    let manager: string;
+    const roleIds: string[] = [];
+
+    /** A platform user whose only role holds exactly `permission` (a genuine acc_app login). */
+    async function plantRoleUser(permission: string, tag: string): Promise<string> {
+      const c = await adminPool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query(`SELECT set_config('app.provisioning','on',true)`);
+        const roleId = (
+          await c.query<{ id: string }>(
+            `INSERT INTO roles (org_id, key, name, is_system_role, allowed_scope_types)
+             VALUES (NULL, $1, 'P1 store threat-model role', false, '{platform}') RETURNING id`,
+            [`p1store_${tag}_${label}`],
+          )
+        ).rows[0]!.id;
+        roleIds.push(roleId);
+        await c.query(
+          `INSERT INTO role_permissions (role_id, permission_id) SELECT $1, id FROM permissions WHERE key = $2`,
+          [roleId, permission],
+        );
+        await c.query(`SELECT set_config('app.is_platform_admin','on',true)`);
+        const userId = (
+          await c.query<{ id: string }>(
+            `INSERT INTO users (email, status, password_hash) VALUES ($1, 'active', 'not-a-login-credential') RETURNING id`,
+            [`p1store-${tag}-${label}@example.test`],
+          )
+        ).rows[0]!.id;
+        await c.query(
+          `INSERT INTO user_roles (user_id, role_id, scope_type, scope_id) VALUES ($1, $2, 'platform', NULL)`,
+          [userId, roleId],
+        );
+        await c.query('COMMIT');
+        return userId;
+      } catch (error) {
+        await c.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        c.release();
+      }
+    }
+
+    beforeAll(async () => {
+      custodian = await plantRoleUser('providers.credentials.manage', 'custodian');
+      manager = await plantRoleUser('providers.manage', 'manager');
+    }, 60_000);
+
+    afterAll(async () => {
+      // Rows attributed to these users (F-4) reference them; the outer afterAll runs later.
+      await adminPool.query(
+        `DELETE FROM provider_credentials WHERE created_by_user_id = ANY($1::uuid[])`,
+        [[custodian, manager]],
+      );
+      await removeIdentities(admin, [custodian, manager]);
+      const d = await adminPool.connect();
+      try {
+        await d.query('BEGIN');
+        await d.query(`SELECT set_config('app.provisioning','on',true)`);
+        await d.query(`DELETE FROM role_permissions WHERE role_id = ANY($1::uuid[])`, [roleIds]);
+        await d.query(`DELETE FROM roles WHERE id = ANY($1::uuid[])`, [roleIds]);
+        await d.query('COMMIT');
+      } finally {
+        d.release();
+      }
+    }, 60_000);
+
+    const revision = async () =>
+      Number(
+        (
+          await adminPool.query<{ r: string }>(
+            `SELECT revision AS r FROM provider_configuration_revision`,
+          )
+        ).rows[0]!.r,
+      );
+    const activeCount = async (id: string) =>
+      Number(
+        (
+          await adminPool.query<{ n: string }>(
+            `SELECT count(*) AS n FROM provider_credentials WHERE provider_id = $1 AND status = 'active'`,
+            [id],
+          )
+        ).rows[0]!.n,
+      );
+    /** Waits until `pid` shows a lock wait (true) or `promise` settles (false). */
+    async function blockedOn(pid: number, promise: Promise<unknown>): Promise<boolean> {
+      let settled = false;
+      void promise.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      for (let i = 0; i < 300 && !settled; i++) {
+        const { rows } = await adminPool.query<{ w: string | null }>(
+          `SELECT wait_event_type AS w FROM pg_stat_activity WHERE pid = $1`,
+          [pid],
+        );
+        if (rows[0]?.w === 'Lock') return true;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return false;
+    }
+    async function openSession(userId: string) {
+      const c = await appPool.connect();
+      await c.query('BEGIN');
+      await c.query("SELECT set_config('app.current_user_id', $1, true)", [userId]);
+      const pid = (await c.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      return { c, pid };
+    }
+
+    it('F-3: acc_dispatch cannot run the bind lookup through the store (permission denied)', async () => {
+      const store = new ProviderCredentialStore(kekPort, onlyNew);
+      const id = await provider();
+      await rotate(store, id, freshValue());
+      await expect(inTx(dispatchPool, (c) => store.openForBind(c, id))).rejects.toMatchObject({
+        code: '42501',
+      });
+    });
+
+    it('F-1: a custodian holding only providers.credentials.manage rotates and revokes; each bumps the revision and notifies', async () => {
+      const store = new ProviderCredentialStore(kekPort, onlyNew);
+      const id = await provider();
+      const listener = await adminPool.connect();
+      const payloads: number[] = [];
+      listener.on('notification', (n) => payloads.push(Number(n.payload)));
+      await listener.query('LISTEN acc_provider_configuration');
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100)); // the fixture's own notification
+        const step = async (work: () => Promise<unknown>, expectedDelta: number) => {
+          const before = await revision();
+          await work();
+          const after = await revision();
+          for (let i = 0; i < 100 && !payloads.includes(after); i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(after - before).toBe(expectedDelta);
+          expect(payloads.filter((p) => p > before)).toEqual(
+            Array.from({ length: expectedDelta }, (_, i) => before + i + 1),
+          );
+        };
+        // First rotation: nothing to retire (no row changed, no bump), one insert.
+        await step(() => rotate(store, id, freshValue(), custodian), 1);
+        // Second rotation: a retire and an insert.
+        await step(() => rotate(store, id, freshValue(), custodian), 2);
+        await step(() => inTx(appPool, (c) => store.revoke(c, id), custodian), 1);
+        expect(await activeCount(id)).toBe(0);
+      } finally {
+        await listener.query('UNLISTEN *').catch(() => undefined);
+        listener.release();
+      }
+    });
+
+    it('F-2: rotation first — a concurrent soft deletion waits, then revokes the rotated credential', async () => {
+      const store = new ProviderCredentialStore(kekPort, onlyNew);
+      const id = await provider('disabled');
+      await rotate(store, id, freshValue(), custodian);
+      const writer = await openSession(custodian);
+      const deleter = await openSession(manager);
+      try {
+        await store.rotate(writer.c, id, freshValue(), custodian);
+        const deletion = deleter.c.query(`UPDATE providers SET deleted_at = now() WHERE id = $1`, [
+          id,
+        ]);
+        expect(await blockedOn(deleter.pid, deletion)).toBe(true);
+        await writer.c.query('COMMIT');
+        await deletion;
+        await deleter.c.query('COMMIT');
+      } finally {
+        for (const s of [writer, deleter]) {
+          await s.c.query('ROLLBACK').catch(() => undefined);
+          s.c.release();
+        }
+      }
+      expect(await activeCount(id)).toBe(0);
+      expect((await stored(id)).map((r) => [r.version, r.status])).toEqual([
+        [1, 'retired'],
+        [2, 'revoked'],
+      ]);
+    });
+
+    it('F-2: deletion first — a concurrent rotation waits, then is write_refused; the earlier version stays revoked', async () => {
+      const store = new ProviderCredentialStore(kekPort, onlyNew);
+      const id = await provider('disabled');
+      await rotate(store, id, freshValue(), custodian);
+      const writer = await openSession(custodian);
+      const deleter = await openSession(manager);
+      const value = freshValue();
+      try {
+        await deleter.c.query(`UPDATE providers SET deleted_at = now() WHERE id = $1`, [id]);
+        const rotation = store.rotate(writer.c, id, value, custodian).catch((e: unknown) => e);
+        expect(await blockedOn(writer.pid, rotation)).toBe(true);
+        await deleter.c.query('COMMIT');
+        const failure = await rotation;
+        expect(failure).toBeInstanceOf(ProviderCredentialError);
+        expect(failure).toMatchObject({ code: 'write_refused' });
+        expect(JSON.stringify(failure)).not.toContain(value);
+        await writer.c.query('COMMIT'); // the savepoint was rolled back: nothing to commit
+      } finally {
+        for (const s of [writer, deleter]) {
+          await s.c.query('ROLLBACK').catch(() => undefined);
+          s.c.release();
+        }
+      }
+      expect(await activeCount(id)).toBe(0);
+      expect((await stored(id)).map((r) => [r.version, r.status])).toEqual([[1, 'revoked']]);
+    });
+
+    it('F-4: an actor other than the session user is refused by the database; a missing one by the store, before SQL', async () => {
+      const store = new ProviderCredentialStore(kekPort, onlyNew);
+      const id = await provider();
+      const value = freshValue();
+      const mismatch = await inTx(
+        appPool,
+        (c) => store.rotate(c, id, value, platformAdmin),
+        custodian,
+      ).catch((e: unknown) => e);
+      expect(mismatch).toMatchObject({ code: 'write_refused' });
+      expect(JSON.stringify(mismatch)).not.toContain(value);
+      const missing = await inTx(
+        appPool,
+        (c) => store.rotate(c, id, value, null as unknown as string),
+        custodian,
+      ).catch((e: unknown) => e);
+      expect(missing).toMatchObject({ code: 'actor_required' });
+      expect(await stored(id)).toEqual([]);
+      // The custodian naming itself succeeds and is recorded as the creator.
+      await rotate(store, id, value, custodian);
+      expect(
+        (
+          await adminPool.query(
+            `SELECT created_by_user_id FROM provider_credentials WHERE provider_id = $1`,
+            [id],
+          )
+        ).rows,
+      ).toEqual([{ created_by_user_id: custodian }]);
+    });
   });
 });

@@ -252,6 +252,9 @@ describe('tenant-context trust model — what acc_app can do with session variab
     'fn_organizations_guard_reseller_id',
     'fn_protect_system_role_permissions',
     'fn_protect_system_roles',
+    // SMPP P1 remediation (0072, F-1): bumps and announces the provider configuration revision when
+    // a credential statement changed a row, so a credential-only custodian's write is announced.
+    'fn_provider_credentials_configuration_changed',
     // SMPP P1 (0071, DBSEC-7): revokes the active credential when its provider is deleted or leaves
     // smpp. Definer so the revocation happens whatever credential permission the writer holds.
     'fn_providers_revoke_credentials',

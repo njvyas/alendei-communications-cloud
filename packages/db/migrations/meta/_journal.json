@@ -505,6 +505,13 @@
       "when": 1795651200000,
       "tag": "0071_smpp_p1_provider_credential_storage",
       "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1795737600000,
+      "tag": "0072_smpp_p1_threat_model_remediation",
+      "breakpoints": true
     }
   ]
 }

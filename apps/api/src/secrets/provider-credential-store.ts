@@ -9,10 +9,11 @@
  *   write only for a holder of `providers.credentials.manage`. `acc_app` may WRITE an envelope but
  *   holds no SELECT on the envelope column, so nothing it runs can read one back; every method
  *   here returns only the masked status (`configured`, `version`, `kekId`, `updatedAt`).
- * - The worker's bind lookup runs as `acc_dispatch` through `app_smpp_bind_credential(uuid)`, the
- *   only way that principal can reach an envelope. It is for session start, rebind and
- *   reconciliation, never per message, and takes no claim or message: claim fencing (ADR-014)
- *   is a different path and grants no credential access.
+ * - The bind lookup runs as `acc_smpp_session`, the P2 session registry's own principal, through
+ *   `app_smpp_bind_credential(uuid)`, the only way any principal can reach an envelope. It is for
+ *   session start, rebind and reconciliation, never per message, and takes no claim or message.
+ *   `acc_dispatch` (per-message dispatch, claim fencing under ADR-014) cannot execute it
+ *   (migration 0072, threat-model finding F-3; ADR-017 amendment §2.6.3).
  *
  * Nothing here is registered with Nest in P1: no route, worker or session uses it until P2/P3.
  * Every refusal is a `ProviderCredentialError` with a fixed code and message; no value,
@@ -27,6 +28,7 @@ import {
   sealStoredProviderCredential,
   storedProviderCredentialReference,
 } from './provider-credential';
+import { PROVIDER_CHILD_LOCK_CLASS } from '@acc/db';
 import type { QueryResult, QueryResultRow } from 'pg';
 
 import type { SecretsPort } from './secrets.port';
@@ -58,6 +60,20 @@ function checkProviderId(providerId: string): void {
 
 const ROTATE_SAVEPOINT = 'acc_provider_credential_rotate';
 
+/** A user id as the API carries it: a lower-case UUID. Anything else never reaches SQL. */
+const ACTOR_USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Every write is attributed (threat-model finding F-4): a missing or malformed actor is refused
+ * before any SQL. The database refuses an actor other than the session's own user
+ * (`provider_credentials_created_by_self`, migration 0072).
+ */
+function checkActorUserId(actorUserId: unknown): asserts actorUserId is string {
+  if (typeof actorUserId !== 'string' || !ACTOR_USER_ID.test(actorUserId)) {
+    throw new ProviderCredentialError('actor_required');
+  }
+}
+
 /**
  * A concurrent writer for the same provider: a duplicate version, a second active row, or a
  * version that no longer exceeds every earlier one. Anything else (RLS refusal, a provider that
@@ -82,17 +98,21 @@ export class ProviderCredentialStore {
 
   /**
    * Seals `value` for the provider's next version under the current KEK, retires the active
-   * version and inserts the new one, in the caller's transaction. A concurrent writer for the
-   * same provider makes one of the two fail with `version_conflict` (the version uniqueness and
-   * the one-active index decide), never two active rows.
+   * version and inserts the new one, in the caller's transaction, attributed to `actorUserId`
+   * (the session's own platform user). A concurrent writer for the same provider makes one of
+   * the two fail with `version_conflict` (the version uniqueness and the one-active index
+   * decide), never two active rows. A concurrent deletion of the provider, or its move off the
+   * smpp adapter, is serialised against the whole rotation (F-2): whichever commits first, no
+   * active credential remains on a deleted or non-smpp provider.
    */
   async rotate(
     app: StoreSqlRunner,
     providerId: string,
     value: string,
-    actorUserId: string | null,
+    actorUserId: string,
   ): Promise<StoredProviderCredentialStatus> {
     checkProviderId(providerId);
+    checkActorUserId(actorUserId);
     assertSmppBindValue(value); // before any SQL: an invalid value never reaches the database
     // Retire + insert are one unit (DBSEC-2): a savepoint inside the caller's transaction, which
     // also refuses a caller that is not in a transaction block at all.
@@ -102,6 +122,14 @@ export class ProviderCredentialStore {
       throw new ProviderCredentialError('write_refused');
     }
     try {
+      // F-2: the provider's child lock, SHARED, before the first row lock (the retire below).
+      // The deletion side takes the row lock on providers, then this key EXCLUSIVE, then the
+      // credential rows it revokes; taking the key first here keeps the two orders compatible
+      // (no deadlock). The insert trigger takes the same key again, which is a no-op.
+      await app.query('SELECT pg_advisory_xact_lock_shared($1::int4, hashtext($2::text))', [
+        PROVIDER_CHILD_LOCK_CLASS,
+        providerId,
+      ]);
       const latest = await app.query<{ next: number }>(
         'SELECT coalesce(max(version), 0) + 1 AS next FROM provider_credentials WHERE provider_id = $1',
         [providerId],
@@ -179,16 +207,17 @@ export class ProviderCredentialStore {
   }
 
   /**
-   * The worker's bind lookup, as `acc_dispatch`: the active credential of a live smpp provider,
-   * opened in process, or `null` when the function returns no row (unknown, disabled, deleted,
-   * non-smpp, revoked or never configured — it does not say which).
+   * The session registry's bind lookup, as `acc_smpp_session` (never `acc_dispatch`, which holds
+   * no EXECUTE on the function): the active credential of a live smpp provider, opened in
+   * process, or `null` when the function returns no row (unknown, disabled, deleted, non-smpp,
+   * revoked or never configured — it does not say which). P1 registers no caller.
    */
   async openForBind(
-    dispatch: StoreSqlRunner,
+    session: StoreSqlRunner,
     providerId: string,
   ): Promise<ResolvedCredential | null> {
     checkProviderId(providerId);
-    const { rows } = await dispatch.query<{ version: number; kek_id: string; envelope: string }>(
+    const { rows } = await session.query<{ version: number; kek_id: string; envelope: string }>(
       'SELECT version, kek_id, envelope FROM app_smpp_bind_credential($1::uuid)',
       [providerId],
     );

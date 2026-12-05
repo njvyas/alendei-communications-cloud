@@ -91,6 +91,34 @@ const SMPP_P1_STORAGE_0071 = new Set([
   'credential',
 ]);
 
+/**
+ * SMPP P1 threat-model remediation (migration 0072; findings F-1..F-4, F-6): the second and last
+ * migration that may name provider_credentials. It creates no table or column and grants no
+ * table privilege; each identifier below is a trigger, function or constraint of the 0071
+ * table, the definer owner it hardens, or the bind lookup whose EXECUTE moves to
+ * acc_smpp_session. `PASSWORD` is the `PASSWORD NULL` clause; `credential` is message text.
+ */
+const SMPP_P1_REMEDIATION_MIGRATION = '0072_smpp_p1_threat_model_remediation.sql';
+const SMPP_P1_REMEDIATION_0072 = new Set([
+  'provider_credentials',
+  'provider_credentials_created_active',
+  'provider_credentials_created_by_self',
+  'provider_credentials_immutable',
+  'provider_credentials_retired_at_once',
+  'provider_credentials_status_forward',
+  'provider_credentials_version_advances',
+  'fn_provider_credentials_guard',
+  'fn_provider_credentials_configuration_changed',
+  'trg_provider_credentials_configuration_changed',
+  'trg_provider_credentials_configuration_inserted',
+  'trg_provider_credentials_configuration_updated',
+  'trg_provider_credentials_0_serialize',
+  'acc_smpp_credential_owner',
+  'app_smpp_bind_credential',
+  'PASSWORD',
+  'credential',
+]);
+
 /** Provider code: the registry, the adapters, their contracts and the catalogue schema. */
 const isProviderCode = (rel: string) =>
   /^apps\/api\/src\/(providers|provider-adapters)\//.test(rel) ||
@@ -307,9 +335,11 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       }));
     expect(migrations.filter((m) => m.n.startsWith('0024_')).length).toBe(1);
     // SMPP P1 (CTO authorisation 04-Dec-2026): migration 0071 is the one migration that creates
-    // and names provider_credentials. Its shape is pinned exactly in the P1 test below.
+    // provider_credentials; 0072 (threat-model remediation) is the only other one that names it.
+    // Both shapes are pinned exactly in the P1 tests below.
     expect(migrations.filter((m) => /provider_credentials/i.test(m.sql)).map((m) => m.n)).toEqual([
       SMPP_P1_MIGRATION,
+      SMPP_P1_REMEDIATION_MIGRATION,
     ]);
     const phase2 = migrations.filter((m) => Number(m.n.slice(0, 4)) >= 18);
     // 0018–0024 at the end of Phase 2; a later migration is checked the same way.
@@ -457,6 +487,8 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
     expect(phase8b3bScheduler).toBeDefined();
     const smppP1Storage = migrations.find((m) => m.n === SMPP_P1_MIGRATION);
     expect(smppP1Storage).toBeDefined();
+    const smppP1Remediation = migrations.find((m) => m.n === SMPP_P1_REMEDIATION_MIGRATION);
+    expect(smppP1Remediation).toBeDefined();
     expect(
       phase2.flatMap((m) =>
         [...m.sql.matchAll(/\w*(?:credential|secret|passw|api_?key|token)\w*/gi)]
@@ -477,6 +509,7 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
           .filter((x) => !(m === phase8b3Automation && CAMPAIGN_AUTOMATION_0068.has(x[0])))
           .filter((x) => !(m === phase8b3bScheduler && CAMPAIGN_INITIATOR_0070.has(x[0])))
           .filter((x) => !(m === smppP1Storage && SMPP_P1_STORAGE_0071.has(x[0])))
+          .filter((x) => !(m === smppP1Remediation && SMPP_P1_REMEDIATION_0072.has(x[0])))
           .map((x) => `${m.n}: ${x[0]}`),
       ),
     ).toEqual([]);
@@ -524,7 +557,8 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       'GRANT SELECT ("provider_id", "version", "kek_id", "envelope", "status") ON "provider_credentials" TO acc_smpp_credential_owner;',
     ]);
     // The one function that returns an envelope: definer, fixed search_path, owned by the
-    // NOLOGIN owner, executable by acc_dispatch alone. No other EXECUTE grant in 0071.
+    // NOLOGIN owner. 0071 granted EXECUTE to acc_dispatch alone; 0072 (F-3) moves it to
+    // acc_smpp_session (pinned in the next test). No other EXECUTE grant in 0071.
     const fn =
       /CREATE FUNCTION public\.app_smpp_bind_credential\(p_provider_id uuid\)([\s\S]*?)\$\$;/.exec(
         sql,
@@ -554,6 +588,50 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       ),
     ).not.toBeNull();
     expect(sql).toContain('REVOKE ALL ON FUNCTION fn_providers_revoke_credentials() FROM PUBLIC;');
+  });
+
+  it('SMPP P1 remediation (0072): no table, column or table grant; one fixed definer bump; the bind lookup moves from acc_dispatch to acc_smpp_session', () => {
+    const sql = readFileSync(
+      join(ROOT, 'packages/db/migrations', SMPP_P1_REMEDIATION_MIGRATION),
+      'utf8',
+    )
+      .replace(/--.*$/gm, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(sql).not.toMatch(/CREATE\s+TABLE|ADD\s+COLUMN|ALTER\s+TABLE/i);
+    // No table privilege is granted or revoked; only these function and schema statements.
+    expect(
+      [...sql.matchAll(/^\s*(GRANT|REVOKE)\b[^;]*;/gim)].map((m) =>
+        m[0].trim().replace(/\s+/g, ' '),
+      ),
+    ).toEqual([
+      'REVOKE ALL ON FUNCTION public.fn_providers_deleted_at_write_once() FROM PUBLIC;',
+      'REVOKE ALL ON FUNCTION public.fn_provider_smpp_profiles_guard() FROM PUBLIC;',
+      'REVOKE ALL ON FUNCTION fn_providers_child_serialize() FROM PUBLIC;',
+      'REVOKE ALL ON FUNCTION fn_provider_child_serialize() FROM PUBLIC;',
+      'REVOKE ALL ON FUNCTION fn_provider_credentials_configuration_changed() FROM PUBLIC;',
+      'REVOKE ALL ON FUNCTION fn_provider_credentials_guard() FROM PUBLIC;',
+      'GRANT USAGE ON SCHEMA public TO acc_smpp_session;',
+      'REVOKE EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) FROM acc_dispatch;',
+      'GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_smpp_session;',
+    ]);
+    // One definer: the configuration bump. It touches the revision row and the notification
+    // only — no credential column, no envelope, no argument.
+    expect([...sql.matchAll(/SECURITY DEFINER/g)]).toHaveLength(1);
+    const bump =
+      /CREATE FUNCTION fn_provider_credentials_configuration_changed\(\) RETURNS trigger([\s\S]*?)\$\$;/.exec(
+        sql,
+      )?.[1] ?? '';
+    expect(bump).toContain('SECURITY DEFINER SET search_path = pg_catalog, pg_temp');
+    expect(bump).not.toMatch(/envelope|kek_id|provider_credentials|EXECUTE|claim|message/i);
+    expect(bump.match(/UPDATE public\.provider_configuration_revision/g)).toHaveLength(1);
+    expect(bump).toContain("pg_catalog.pg_notify('acc_provider_configuration', v_revision::text)");
+    // The session principal and the hardened owner: NOLOGIN, no password, no attribute.
+    expect(sql).toMatch(
+      /CREATE ROLE acc_smpp_session NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;/,
+    );
+    expect(sql).toMatch(/^ALTER ROLE acc_smpp_credential_owner PASSWORD NULL;/m);
+    expect(sql).not.toMatch(/\bLOGIN\b(?<!NOLOGIN)/);
+    expect([...sql.matchAll(/\bGRANT\s+acc_\w+\s+TO\b/gi)]).toEqual([]);
   });
 
   it('R-2 (review R2-F3): the SMPP runtime token, which carries the credential source, is named only by its definition, its deployment-plane provider and ProviderAdaptersModule', () => {

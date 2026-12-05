@@ -29,6 +29,8 @@ const kekPort: SecretsPort = {
 };
 const PROVIDER = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
 const OTHER = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c';
+/** The acting platform user (threat-model finding F-4: every write names one). */
+const ACTOR = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a6d';
 
 describe('storedProviderCredentialReference', () => {
   it('binds a lower-case provider UUID and a positive version', () => {
@@ -232,7 +234,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
     ['second active row', pgError('23505', 'provider_credentials_one_active_key', 'dup')],
     ['version not advancing', pgError('23514', 'provider_credentials_version_advances', 'chk')],
   ])('maps a %s to version_conflict', async (_case, error) => {
-    await expect(store.rotate(failingRunner(error), PROVIDER, 'abc', null)).rejects.toMatchObject({
+    await expect(store.rotate(failingRunner(error), PROVIDER, 'abc', ACTOR)).rejects.toMatchObject({
       code: 'version_conflict',
     });
   });
@@ -244,7 +246,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
       'new row violates policy; values (accpc2.k-curr.SECRET)',
     );
     const failure = await store
-      .rotate(failingRunner(leaky), PROVIDER, 'abc', null)
+      .rotate(failingRunner(leaky), PROVIDER, 'abc', ACTOR)
       .catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ProviderCredentialError);
     expect(failure).toMatchObject({ code: 'write_refused' });
@@ -255,7 +257,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
   it('never sends the plaintext value to the database', async () => {
     const value = 'Pl41nTx!';
     const runner = failingRunner(pgError('42501', 'x', 'refused'));
-    await store.rotate(runner, PROVIDER, value, null).catch(() => undefined);
+    await store.rotate(runner, PROVIDER, value, ACTOR).catch(() => undefined);
     const sent = JSON.stringify([runner.texts, runner.values]);
     expect(sent).not.toContain(value);
     expect(sent).toContain('accpc2.k-curr.');
@@ -263,7 +265,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
 
   it('rotate runs retire + insert under one savepoint, rolled back on failure (DBSEC-2)', async () => {
     const runner = failingRunner(pgError('42501', 'x', 'refused'));
-    await store.rotate(runner, PROVIDER, 'abc', null).catch(() => undefined);
+    await store.rotate(runner, PROVIDER, 'abc', ACTOR).catch(() => undefined);
     expect(runner.texts[0]).toBe('SAVEPOINT acc_provider_credential_rotate');
     expect(runner.texts.at(-1)).toBe('ROLLBACK TO SAVEPOINT acc_provider_credential_rotate');
     expect(runner.texts.some((t) => t.startsWith('RELEASE'))).toBe(false);
@@ -281,7 +283,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
         return { rows: [] };
       }) as unknown as StoreSqlRunner['query'],
     };
-    await expect(store.rotate(runner, PROVIDER, 'abc', null)).resolves.toMatchObject({
+    await expect(store.rotate(runner, PROVIDER, 'abc', ACTOR)).resolves.toMatchObject({
       configured: true,
       version: 1,
     });
@@ -297,7 +299,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
         throw pgError('25P01', '', 'SAVEPOINT can only be used in transaction blocks');
       }) as unknown as StoreSqlRunner['query'],
     };
-    await expect(store.rotate(runner, PROVIDER, 'abc', null)).rejects.toMatchObject({
+    await expect(store.rotate(runner, PROVIDER, 'abc', ACTOR)).rejects.toMatchObject({
       code: 'write_refused',
     });
     expect(texts).toEqual(['SAVEPOINT acc_provider_credential_rotate']);
@@ -312,7 +314,7 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
       }) as unknown as StoreSqlRunner['query'],
     };
     for (const bad of [PROVIDER.toUpperCase(), 'not-a-uuid', '']) {
-      await expect(store.rotate(runner, bad, 'abc', null)).rejects.toMatchObject({
+      await expect(store.rotate(runner, bad, 'abc', ACTOR)).rejects.toMatchObject({
         code: 'invalid_reference',
       });
       await expect(store.openForBind(runner, bad)).rejects.toMatchObject({
@@ -321,10 +323,51 @@ describe('ProviderCredentialStore error mapping (no database)', () => {
       await expect(store.status(runner, bad)).rejects.toMatchObject({ code: 'invalid_reference' });
       await expect(store.revoke(runner, bad)).rejects.toMatchObject({ code: 'invalid_reference' });
     }
-    await expect(store.rotate(runner, PROVIDER, '123456789', null)).rejects.toMatchObject({
+    await expect(store.rotate(runner, PROVIDER, '123456789', ACTOR)).rejects.toMatchObject({
       code: 'value_invalid',
     });
     expect(texts).toEqual([]);
+  });
+
+  it('refuses a missing or malformed actor before any SQL (F-4)', async () => {
+    const texts: string[] = [];
+    const runner: StoreSqlRunner = {
+      query: (async (text: string) => {
+        texts.push(text);
+        return { rows: [] };
+      }) as unknown as StoreSqlRunner['query'],
+    };
+    for (const bad of [null, undefined, '', 'not-a-uuid', ACTOR.toUpperCase(), ` ${ACTOR}`, 42]) {
+      await expect(
+        store.rotate(runner, PROVIDER, 'abc', bad as unknown as string),
+      ).rejects.toMatchObject({ code: 'actor_required' });
+    }
+    expect(texts).toEqual([]);
+  });
+
+  it('takes the provider child lock SHARED before its first row lock, and attributes the insert to the actor (F-2, F-4)', async () => {
+    const calls: Array<{ text: string; values?: unknown[] }> = [];
+    const runner: StoreSqlRunner = {
+      query: (async (text: string, values?: unknown[]) => {
+        calls.push({ text, values });
+        if (text.includes('max(version)')) return { rows: [{ next: 1 }] };
+        if (text.startsWith('INSERT')) {
+          return { rows: [{ version: 1, kek_id: 'k-curr', created_at: new Date(0) }] };
+        }
+        return { rows: [] };
+      }) as unknown as StoreSqlRunner['query'],
+    };
+    await store.rotate(runner, PROVIDER, 'abc', ACTOR);
+    expect(calls[0]!.text).toBe('SAVEPOINT acc_provider_credential_rotate');
+    expect(calls[1]).toEqual({
+      text: 'SELECT pg_advisory_xact_lock_shared($1::int4, hashtext($2::text))',
+      values: [482_019_312, PROVIDER],
+    });
+    const retire = calls.findIndex((c) => c.text.trimStart().startsWith('UPDATE'));
+    const insert = calls.findIndex((c) => c.text.trimStart().startsWith('INSERT'));
+    expect(retire).toBeGreaterThan(1);
+    expect(insert).toBeGreaterThan(retire);
+    expect(calls[insert]!.values?.[4]).toBe(ACTOR);
   });
 
   it('openForBind returns null when the lookup returns no row, and never queries the table', async () => {
