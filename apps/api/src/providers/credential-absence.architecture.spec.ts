@@ -670,6 +670,16 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
     ]) {
       expect(check).toContain(reason);
     }
+    // P2-B: after the grants the bind lookup's EXECUTE list is exactly owner + session role.
+    expect(check).toContain('bind lookup EXECUTE grant list is not exactly its designated owner');
+    expect(check).toContain('a.grantee NOT IN (p.proowner, v_role)');
+    // O-2: the explicit PostgreSQL 16+ guard is the migration's first statement.
+    const firstStatement = sql.split('--> statement-breakpoint')[0]?.trim() ?? '';
+    expect(firstStatement).toMatch(/^DO \$\$/);
+    expect(firstStatement).toContain(
+      "IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN",
+    );
+    expect(firstStatement).toContain('migration 0072 requires PostgreSQL 16 or later');
     // The runner exemption is the automatic ADMIN-only grant, nothing wider.
     expect(check).toContain(
       'NOT (member = v_runner AND admin_option AND NOT inherit_option AND NOT set_option)',

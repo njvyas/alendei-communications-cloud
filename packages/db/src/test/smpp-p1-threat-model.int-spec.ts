@@ -743,6 +743,8 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
     const STATEMENTS = SECTION.split('--> statement-breakpoint').filter((s) =>
       s.replace(/--.*$/gm, '').trim(),
     );
+    // Kept out of the substituted text: the real role, not the throwaway stand-in.
+    const REAL_SESSION_ROLE = ['acc', 'smpp', 'session'].join('_');
     const isGrant = (s: string) => /^\s*(GRANT|REVOKE)\b/.test(s.replace(/--.*$/gm, '').trim());
 
     type Options = {
@@ -766,6 +768,12 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
       const client = await admin.connect();
       try {
         await client.query('BEGIN');
+        // P2-B: the post-grant check requires the bind lookup's EXECUTE list to be exactly its owner
+        // and the session role. In this clone the real acc_smpp_session already holds it, so it is
+        // withdrawn here (rolled back with everything else) to let the throwaway role stand in.
+        await client.query(
+          `REVOKE EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) FROM ${REAL_SESSION_ROLE}`,
+        );
         await prepare(client, role);
         await client.query('RESET ROLE');
         for (const statement of STATEMENTS) {
@@ -1168,6 +1176,90 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
         providers: '42501',
         messages: '42501',
         users: '42501',
+      });
+    });
+
+    // P2-B: the bind lookup's EXECUTE list must end exactly as owner + session role.
+    const EXACT_ACL = 'bind lookup EXECUTE grant list is not exactly its designated owner';
+    it.each<[string, (c: PoolClient, role: string) => Promise<void>]>([
+      [
+        'another grantee carried over from 0071 (acc_app)',
+        (c) =>
+          c
+            .query(`GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_app`)
+            .then(() => undefined),
+      ],
+      [
+        'PUBLIC',
+        (c) =>
+          c
+            .query(`GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO PUBLIC`)
+            .then(() => undefined),
+      ],
+      [
+        'an owner other than acc_smpp_credential_owner',
+        (c) =>
+          c
+            .query(`ALTER FUNCTION public.app_smpp_bind_credential(uuid) OWNER TO CURRENT_USER`)
+            .then(() => undefined),
+      ],
+    ])(
+      'P2-B: a bind lookup with %s is refused after the grants, and left as found',
+      async (_, plant) => {
+        await expect(
+          applySection(
+            async (c) => plant(c, ''),
+            async () => 'granted',
+          ),
+        ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
+      },
+    );
+
+    it('P2-B: a grantee added after the grants is refused by the re-check', async () => {
+      await expect(
+        applySection(
+          async () => undefined,
+          async () => 'granted',
+          {
+            beforeRecheck: (c) =>
+              c
+                .query(`GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_app`)
+                .then(() => undefined),
+          },
+        ),
+      ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
+    });
+
+    it('P2-B: on success the EXECUTE grant list is exactly the owner and the session role', async () => {
+      expect(
+        await applySection(
+          async () => undefined,
+          async (c, role) =>
+            (
+              await c.query(
+                `SELECT array_agg(DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END
+                                  ORDER BY CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END) AS g
+                   FROM pg_proc p, aclexplode(p.proacl) a
+                  WHERE p.oid = 'public.app_smpp_bind_credential(uuid)'::regprocedure
+                    AND a.privilege_type = 'EXECUTE'`,
+              )
+            ).rows[0].g
+              .map((g: string) => (g === role ? 'SESSION' : g))
+              .sort(),
+        ),
+      ).toEqual(['SESSION', 'acc_smpp_credential_owner'].sort());
+    });
+
+    // O-2: the explicit PostgreSQL 16+ guard is the migration's first statement.
+    it('O-2: the version guard runs first and refuses a server below its threshold with a clear message', async () => {
+      const guard = MIGRATION_TEXT.split('--> statement-breakpoint')[0] ?? '';
+      expect(guard).toContain("current_setting('server_version_num')::integer < 160000");
+      expect(guard.replace(/--.*$/gm, '').trim()).toMatch(/^DO \$\$/);
+      await expect(admin.query(guard)).resolves.toBeDefined();
+      // The same block with a threshold above any real server stands in for PostgreSQL 15.
+      await expect(admin.query(guard.replace('< 160000', '< 99990000'))).rejects.toMatchObject({
+        code: '0A000',
+        message: expect.stringContaining('migration 0072 requires PostgreSQL 16 or later'),
       });
     });
 

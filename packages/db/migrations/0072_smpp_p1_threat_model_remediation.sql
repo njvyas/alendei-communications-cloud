@@ -23,7 +23,21 @@
 --         restated even when the role already exists (N-2), and a pre-existing role carrying any
 --         attribute, membership, setting or privilege beyond that posture is refused (N2R-1..7).
 --
--- Requires PostgreSQL 16 or later. Assumes one migration runner per cluster (section 5).
+-- Requires PostgreSQL 16 or later (guard below). Assumes one migration runner per cluster, a runner
+-- with TEMP on the database and the default createrole_self_grant (section 5).
+
+-- --- 0. Version guard (O-2) ------------------------------------------------------------------
+-- Section 5 reads pg_auth_members.inherit_option / set_option, which PostgreSQL 15 lacks; fail with a
+-- clear message before anything else runs, instead of an undefined-column error midway.
+DO $$
+BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION 'migration 0072 requires PostgreSQL 16 or later (server_version_num %)',
+      pg_catalog.current_setting('server_version_num')
+      USING ERRCODE = 'feature_not_supported';
+  END IF;
+END
+$$;--> statement-breakpoint
 
 -- --- 1. F-6: DDL hardening ---------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.fn_providers_deleted_at_write_once() FROM PUBLIC;--> statement-breakpoint
@@ -196,7 +210,11 @@ REVOKE ALL ON FUNCTION fn_provider_credentials_guard() FROM PUBLIC;--> statement
 --   * holds, on the bind lookup or schema public, anything but EXECUTE / USAGE, or a grant option
 --     (CREATE on public shares the USAGE dependency entry, so the ACL itself is read).
 -- It runs before the grants and again after them, when it also requires NOLOGIN, NOCREATEROLE,
--- NOINHERIT and both expected grants. Requires PostgreSQL 16+ (pg_auth_members options).
+-- NOINHERIT, both expected grants, and an EXECUTE grant list on the bind lookup of exactly its
+-- designated owner (acc_smpp_credential_owner) and this role: no PUBLIC entry, no other grantee
+-- (P2-B). Migration prerequisites (fail closed otherwise): TEMP on the database (the helper lives in
+-- pg_temp) and the default createrole_self_grant (a runner self-grant with INHERIT or SET is refused).
+-- Requires PostgreSQL 16+ (pg_auth_members options; section 0 guard).
 CREATE FUNCTION pg_temp.acc_smpp_session_posture(p_stage text) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -250,6 +268,16 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
                      WHERE n.oid = v_public AND a.grantee = v_role AND a.privilege_type = 'USAGE')) THEN
     v_reason := 'lacks EXECUTE on the bind lookup or USAGE on schema public';
+  ELSIF v_after AND (
+        (SELECT p.proacl IS NULL
+                OR p.proowner IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles
+                                                 WHERE rolname = 'acc_smpp_credential_owner')
+           FROM pg_catalog.pg_proc p WHERE p.oid = v_bind)
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p, pg_catalog.aclexplode(p.proacl) a
+                 WHERE p.oid = v_bind AND a.grantee NOT IN (p.proowner, v_role))) THEN
+    -- P2-B: an upgrade must not carry other holders (or PUBLIC, grantee 0) of the bind lookup over
+    -- from 0071 or from out-of-band grants. Refused, not revoked, like every other finding here.
+    v_reason := 'bind lookup EXECUTE grant list is not exactly its designated owner acc_smpp_credential_owner and the session role';
   END IF;
   IF v_reason IS NOT NULL THEN
     RAISE EXCEPTION 'acc_smpp_session % (%); refusing to grant it the bind lookup', v_reason, p_stage

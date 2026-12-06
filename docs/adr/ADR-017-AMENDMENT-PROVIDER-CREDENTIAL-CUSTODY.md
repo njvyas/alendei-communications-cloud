@@ -183,14 +183,14 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
   - `EXECUTE` is revoked from `acc_dispatch`.
   - Tests prove a genuine `acc_dispatch` login is refused (`42501`), and that the function behaves as before for `acc_smpp_session`.
   - `db:roles:reconcile` does not give it `LOGIN`: it is not in `ROLE_PASSWORD_VARIABLES`.
-  - **N-2 and follow-up N2R-1..7 (reviews of `9bdb592` and `cdbc08a`).** The role is created only if absent. **Privilege boundary:** whether 0072 creates the role or finds it, the role must end in exactly this state, or the migration fails with `42501` and rolls back.
+  - **N-2 and follow-ups N2R-1..7 and P2-A..D / O-1 / O-2 (reviews of `9bdb592`, `cdbc08a` and `c1fc930`).** The role is created only if absent. **Privilege boundary:** whether 0072 creates the role or finds it, the role must end in exactly this state, or the migration fails with `42501` and rolls back.
     - Attributes are `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, with no password.
     - It is a member of no role.
     - It has no member, except the migrating role's automatic `ADMIN`-only grant (no `INHERIT`, no `SET`), which PostgreSQL 16+ gives a `CREATEROLE` runner and which it cannot remove. A membership with no options at all is refused too.
     - It has no role-level setting (`pg_db_role_setting`, in any database).
     - It has no shared dependency (`pg_shdepend`, cluster-wide), except:
       - in this database, the ACL entries for `EXECUTE` on `app_smpp_bind_credential(uuid)` and `USAGE` on schema `public`, with no grant option and nothing more (`CREATE` on `public` is refused);
-      - in each other database of the cluster, at most one function ACL entry and one schema ACL entry (that database's own 0072 grants).
+      - in each other database of the cluster, at most one function ACL entry and one schema ACL entry. **Their content is not verified (P2-A).** A database's catalogue can be read only from inside that database. Such an entry is admitted whatever it grants: a grant option, `CREATE` on a schema, or `EXECUTE` on any `SECURITY DEFINER` function. It is admitted even in a database where 0072 never ran. The independent review of `c1fc930` demonstrated this. P1 does not close it; the pre-LOGIN gate below does.
     - This excludes:
       - table, column, sequence and other function privileges, including direct access to `provider_credentials`;
       - RLS policies naming the role;
@@ -203,14 +203,24 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
     - **Unconditional restatement.** `NOLOGIN NOCREATEROLE NOINHERIT PASSWORD NULL` is then restated for every role, outside the creation block.
       - `SUPERUSER`, `REPLICATION`, `BYPASSRLS` and `CREATEDB` are refused rather than cleared, because a non-superuser `CREATEROLE` runner cannot change them (PostgreSQL 17 requires `CREATEDB` even to clear `CREATEDB`).
       - Section 5 therefore runs for a runner with or without `CREATEDB`.
-    - **After the grants (N2R-7).** The same check runs again, before 0072 completes. It also requires the attributes above and both expected grants.
+    - **After the grants (N2R-7).** The same check runs again, before 0072 completes. It also requires:
+      - the attributes above and both expected grants;
+      - **(P2-B)** that the `EXECUTE` grant list on `app_smpp_bind_credential(uuid)` contains exactly its designated owner `acc_smpp_credential_owner` and `acc_smpp_session`: no `PUBLIC` entry and no other grantee. A grantee carried over from 0071 or granted out of band is refused, not revoked.
   - **Deployment constraints recorded by this boundary.**
     - **One migration runner per cluster (N2R-4).** A role created by one `CREATEROLE` runner carries that runner's `ADMIN` grant, which another runner sees as a foreign member. Using a second runner is refused.
-    - **PostgreSQL 16 or later (N2R-6).** The check reads `pg_auth_members.inherit_option` and `set_option`, which PostgreSQL 15 lacks.
+    - **PostgreSQL 16 or later (N2R-6, O-2).** The check reads `pg_auth_members.inherit_option` and `set_option`, which PostgreSQL 15 lacks. 0072's first statement is an explicit guard: below `server_version_num` 160000 it fails with `0A000` and "migration 0072 requires PostgreSQL 16 or later", before anything else runs.
+    - **TEMP on the database (D-2).** The check function lives in `pg_temp`, so the migration runner needs `TEMP`. PostgreSQL grants it to `PUBLIC` by default. Where it has been revoked, 0072 fails with "permission denied to create temporary tables", and nothing is applied.
+    - **Default `createrole_self_grant` (D-2).** A runner whose `createrole_self_grant` adds `INHERIT` or `SET` gives itself more than the `ADMIN`-only grant. The check refuses that self-grant as a foreign member, for a newly created role as well as a pre-existing one. The runner's setting must be empty, which is the default.
   - **Residual limits.**
-    - Privileges granted to `PUBLIC` are not specific to this role and are outside this check. The tests confirm the role cannot read `provider_credentials`, `providers`, `messages` or `users` after the migration.
-    - For other databases, the check can count only the function and schema ACL entries. It cannot name them, because each database's own 0072 run verified them at the time.
-    - Changes made after 0072 commits are outside this migration. P2 must re-verify the boundary before it gives the role `LOGIN`.
+    - **PUBLIC (P2-D).** Privileges granted to `PUBLIC` are not specific to this role, so the role check does not see them. The exception is the bind lookup, whose `PUBLIC` entry is refused (P2-B). The review showed that `GRANT SELECT ON provider_credentials TO PUBLIC` and `PUBLIC` default privileges pass 0072. The tests confirm that, without such grants, the role cannot read `provider_credentials`, `providers`, `messages` or `users`. The pre-LOGIN gate requires these grants to be absent.
+    - **Other databases (P2-A).** For other databases, the check can only count function and schema ACL entries; it cannot read or name them (see above).
+    - **Concurrency window (O-1).** The final check runs after the grants, but 0072 commits later: the migrator applies all pending migrations in one transaction. A grant by a concurrent administrator, committed after that final check, is visible to the migration and survives its commit. A concurrent `ALTER ROLE` on the role is serialised and fails. Any change made after the final check is therefore outside this migration, and P2 must re-verify the boundary before it gives the role `LOGIN`.
+    - **The runner's `ADMIN` grant (P2-C, operational risk).** 0072 accepts the migration runner's automatic `ADMIN`-only membership, because a `CREATEROLE` runner cannot remove it. With it, the runner can at any time:
+      - grant itself `SET`, act as `acc_smpp_session` and call the bind lookup;
+      - give the role `LOGIN` and a password.
+      This is the posture §2.6.5(b) calls a weakening for the definer owner. For `acc_smpp_session` it is accepted only as a recorded operational risk, under two conditions:
+      - **Monitoring.** Membership rows for `acc_smpp_session` must be monitored, and any row other than that single `ADMIN`-only grant must alert.
+      - **Revalidation before `LOGIN`.** The pre-LOGIN gate must revalidate memberships before `LOGIN` is granted.
     - On a managed service, section 5's `GRANT`/`REVOKE` still need ownership of the bind lookup and schema `public`, which the runner lacks. That is F-5 (§2.6.5), still open.
 - **P2 architecture (required; not implemented here).**
 
@@ -225,6 +235,24 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
   - the separate connection, process placement and KEK custody above are implemented;
   - an architecture test pins that no dispatch module imports the session pool or the KEK reference;
   - the ADR-014 threat-model re-review accepts them.
+- **Mandatory pre-LOGIN security gate (P2; nothing here is implemented in P1).** Immediately before `acc_smpp_session` receives `LOGIN`, in the same change window and with its results recorded, all of the following must pass. Any failure blocks `LOGIN`.
+  1. **Fresh full boundary check.** Re-run the complete §2.6.3 privilege-boundary check: attributes, memberships, role settings, shared dependencies, ACL contents, and the exact bind-lookup grant list.
+  2. **Every database (P2-A).** Either:
+     - run that check inside every database of the cluster that holds a `pg_shdepend` entry for the role, verifying each entry's content; or
+     - refuse any `pg_shdepend` entry for the role outside the target database.
+
+     In addition, restrict the role to the target database: a `pg_hba.conf` rule allowing it only there, and/or `REVOKE CONNECT … FROM PUBLIC` on the other databases.
+  3. **Bind-lookup grantees (P2-B).** The `EXECUTE` grant list on `app_smpp_bind_credential(uuid)` contains exactly `acc_smpp_credential_owner` and `acc_smpp_session`: no `PUBLIC`, no other grantee.
+  4. **Memberships (P2-C).** `acc_smpp_session` belongs to no role. Its only member is the migration runner's single `ADMIN`-only grant, and that runner is the cluster's one designated migration role. Membership monitoring is in place.
+  5. **No PUBLIC access to credential-bearing objects (P2-D).** None of the following carries any `PUBLIC` entry (directly, or for any column):
+     - `provider_credentials`, including its columns;
+     - `provider_smpp_profiles`;
+     - `app_smpp_bind_credential(uuid)`.
+
+     No default privilege in schema `public` grants anything to `PUBLIC` or to `acc_smpp_session`.
+  6. **Prerequisites.** PostgreSQL 16 or later; one migration runner per cluster.
+
+  The gate is implemented with P2's `db:roles:reconcile` change. P2's threat-model re-review must accept it.
 
 #### 2.6.4 F-4: creator attribution
 - **Fix.** `fn_provider_credentials_guard` (replaced in 0072, otherwise identical) refuses an `INSERT` whose `created_by_user_id` is NULL or differs from `app_current_user_id()` (`provider_credentials_created_by_self`). This applies to every session for which `app_session_bypasses_rls()` is false.
