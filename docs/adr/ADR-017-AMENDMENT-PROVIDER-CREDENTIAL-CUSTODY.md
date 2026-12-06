@@ -183,11 +183,35 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
   - `EXECUTE` is revoked from `acc_dispatch`.
   - Tests prove a genuine `acc_dispatch` login is refused (`42501`), and that the function behaves as before for `acc_smpp_session`.
   - `db:roles:reconcile` does not give it `LOGIN`: it is not in `ROLE_PASSWORD_VARIABLES`.
-  - **N-2 (review of `9bdb592`).** The role is created only if absent, so a pre-existing role kept whatever it had. 0072 now handles both cases:
-    - It refuses a pre-existing role that a non-superuser `CREATEROLE` runner cannot correct (`42501`). That covers a role holding `SUPERUSER`, `REPLICATION` or `BYPASSRLS` (§2.6.5), a role that is a member of another role, and a role that any other role holds with `INHERIT`, `SET` or `ADMIN`. The role running the migration is exempt, because of its unavoidable `CREATEROLE` `ADMIN` grant.
-    - It then restates `NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL` unconditionally, outside the creation block, before any grant. F-5 probe 2 shows a non-superuser runner can set exactly these clauses.
-    - Tests run the migration's own section 5 for both a new role and a pre-existing one.
-    - Not covered: table or column privileges granted to a pre-existing role out of band. The test-time check above only pins the role 0072 creates.
+  - **N-2 and follow-up N2R-1..7 (reviews of `9bdb592` and `cdbc08a`).** The role is created only if absent. **Privilege boundary:** whether 0072 creates the role or finds it, the role must end in exactly this state, or the migration fails with `42501` and rolls back.
+    - Attributes are `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, with no password.
+    - It is a member of no role.
+    - It has no member, except the migrating role's automatic `ADMIN`-only grant (no `INHERIT`, no `SET`), which PostgreSQL 16+ gives a `CREATEROLE` runner and which it cannot remove. A membership with no options at all is refused too.
+    - It has no role-level setting (`pg_db_role_setting`, in any database).
+    - It has no shared dependency (`pg_shdepend`, cluster-wide), except:
+      - in this database, the ACL entries for `EXECUTE` on `app_smpp_bind_credential(uuid)` and `USAGE` on schema `public`, with no grant option and nothing more (`CREATE` on `public` is refused);
+      - in each other database of the cluster, at most one function ACL entry and one schema ACL entry (that database's own 0072 grants).
+    - This excludes:
+      - table, column, sequence and other function privileges, including direct access to `provider_credentials`;
+      - RLS policies naming the role;
+      - default privileges;
+      - ownership of any object;
+      - database and tablespace privileges;
+      - grants made by the role.
+  - **How it is enforced.** A session-temporary check function (`pg_temp`, invoker rights, read-only catalogue queries, dropped at the end) enforces this boundary:
+    - **Before the grants.** Anything found on a pre-existing role is **refused, never revoked or repaired**. An administrator's configuration is left exactly as found.
+    - **Unconditional restatement.** `NOLOGIN NOCREATEROLE NOINHERIT PASSWORD NULL` is then restated for every role, outside the creation block.
+      - `SUPERUSER`, `REPLICATION`, `BYPASSRLS` and `CREATEDB` are refused rather than cleared, because a non-superuser `CREATEROLE` runner cannot change them (PostgreSQL 17 requires `CREATEDB` even to clear `CREATEDB`).
+      - Section 5 therefore runs for a runner with or without `CREATEDB`.
+    - **After the grants (N2R-7).** The same check runs again, before 0072 completes. It also requires the attributes above and both expected grants.
+  - **Deployment constraints recorded by this boundary.**
+    - **One migration runner per cluster (N2R-4).** A role created by one `CREATEROLE` runner carries that runner's `ADMIN` grant, which another runner sees as a foreign member. Using a second runner is refused.
+    - **PostgreSQL 16 or later (N2R-6).** The check reads `pg_auth_members.inherit_option` and `set_option`, which PostgreSQL 15 lacks.
+  - **Residual limits.**
+    - Privileges granted to `PUBLIC` are not specific to this role and are outside this check. The tests confirm the role cannot read `provider_credentials`, `providers`, `messages` or `users` after the migration.
+    - For other databases, the check can count only the function and schema ACL entries. It cannot name them, because each database's own 0072 run verified them at the time.
+    - Changes made after 0072 commits are outside this migration. P2 must re-verify the boundary before it gives the role `LOGIN`.
+    - On a managed service, section 5's `GRANT`/`REVOKE` still need ownership of the bind lookup and schema `public`, which the runner lacks. That is F-5 (§2.6.5), still open.
 - **P2 architecture (required; not implemented here).**
 
   | Aspect | Requirement |

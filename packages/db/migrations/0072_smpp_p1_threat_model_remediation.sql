@@ -20,8 +20,10 @@
 -- 5. F-3  The bind lookup leaves acc_dispatch: EXECUTE moves to acc_smpp_session, a dedicated
 --         NOLOGIN principal reserved for the P2 session registry. P2 alone may give it LOGIN
 --         (db:roles:reconcile), on a connection and in a process of its own. Its attributes are
---         restated even when the role already exists (N-2), and a pre-existing role whose unsafe
---         posture a non-superuser runner cannot correct is refused.
+--         restated even when the role already exists (N-2), and a pre-existing role carrying any
+--         attribute, membership, setting or privilege beyond that posture is refused (N2R-1..7).
+--
+-- Requires PostgreSQL 16 or later. Assumes one migration runner per cluster (section 5).
 
 -- --- 1. F-6: DDL hardening ---------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.fn_providers_deleted_at_write_once() FROM PUBLIC;--> statement-breakpoint
@@ -172,7 +174,89 @@ REVOKE ALL ON FUNCTION fn_provider_credentials_guard() FROM PUBLIC;--> statement
 -- --- 5. F-3: the session-registry principal --------------------------------------------------
 -- acc_dispatch runs per-message work; it must not be able to fetch any provider's envelope.
 -- acc_smpp_session is the P2 session registry's own principal (ADR-017 amendment §2.6.3): NOLOGIN
--- here, with no table privilege, no membership and EXECUTE on the bind lookup alone.
+-- here, holding USAGE on schema public and EXECUTE on the bind lookup, and nothing else.
+--
+-- N-2 / N2R-1..7: a role that already existed (created out of band, or left by an earlier attempt)
+-- must leave this migration with exactly the posture of a new one, or the migration fails. Nothing
+-- found on a pre-existing role is revoked or repaired: an administrator's configuration is refused,
+-- never silently changed. acc_smpp_session_posture() (a session-temporary helper, dropped below)
+-- refuses, with 42501, a role that:
+--   * holds SUPERUSER, REPLICATION, BYPASSRLS or CREATEDB. A non-superuser CREATEROLE runner cannot
+--     change these (F-5; CREATEDB needs CREATEDB, even to clear it), so they are refused, not altered;
+--   * is a member of any role, whatever the options (predefined roles included);
+--   * has any member other than the migrating role's automatic ADMIN-only grant (no INHERIT, no SET):
+--     PG16+ gives a CREATEROLE runner that grant on every role it creates, and it cannot drop it. A
+--     membership with no options at all is refused too. One migration runner per cluster follows;
+--   * has role-level settings (pg_db_role_setting, any database);
+--   * has any shared dependency (pg_shdepend, cluster-wide) other than, in this database, an ACL entry
+--     on the bind lookup and on schema public, and, in each other database of the cluster, at most one
+--     function ACL entry and one schema ACL entry (that database's own 0072 grants). This refuses
+--     table, column, sequence and other function grants, RLS policies naming the role, default
+--     privileges, object ownership, database and tablespace privileges, and grants made by the role;
+--   * holds, on the bind lookup or schema public, anything but EXECUTE / USAGE, or a grant option
+--     (CREATE on public shares the USAGE dependency entry, so the ACL itself is read).
+-- It runs before the grants and again after them, when it also requires NOLOGIN, NOCREATEROLE,
+-- NOINHERIT and both expected grants. Requires PostgreSQL 16+ (pg_auth_members options).
+CREATE FUNCTION pg_temp.acc_smpp_session_posture(p_stage text) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  v_role oid;
+  v_runner oid;
+  v_db oid;
+  v_bind oid := 'public.app_smpp_bind_credential(uuid)'::pg_catalog.regprocedure;
+  v_public oid := 'public'::pg_catalog.regnamespace;
+  v_after boolean := p_stage = 'after grants';
+  v_reason text;
+BEGIN
+  SELECT oid INTO v_role FROM pg_catalog.pg_roles WHERE rolname = 'acc_smpp_session';
+  SELECT oid INTO v_runner FROM pg_catalog.pg_roles WHERE rolname = current_user;
+  SELECT oid INTO v_db FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database();
+  IF v_role IS NULL THEN
+    v_reason := 'does not exist';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE oid = v_role
+                   AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb)) THEN
+    v_reason := 'holds SUPERUSER, REPLICATION, BYPASSRLS or CREATEDB';
+  ELSIF v_after AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE oid = v_role
+                               AND (rolcanlogin OR rolcreaterole OR rolinherit)) THEN
+    v_reason := 'is not NOLOGIN NOCREATEROLE NOINHERIT';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = v_role) THEN
+    v_reason := 'is a member of another role';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = v_role
+                   AND NOT (member = v_runner AND admin_option AND NOT inherit_option AND NOT set_option)) THEN
+    v_reason := 'has a member other than the migrating role''s automatic ADMIN-only grant';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting WHERE setrole = v_role) THEN
+    v_reason := 'has role-level settings';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend d
+                 WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = v_role
+                   AND NOT (d.deptype = 'a' AND d.objsubid = 0 AND (
+                         (d.dbid = v_db AND (
+                             (d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = v_bind)
+                          OR (d.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND d.objid = v_public)))
+                      OR (d.dbid NOT IN (0, v_db) AND d.classid IN ('pg_catalog.pg_proc'::pg_catalog.regclass,
+                                                               'pg_catalog.pg_namespace'::pg_catalog.regclass)))))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend d
+                 WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = v_role
+                   AND d.dbid NOT IN (0, v_db)
+                 GROUP BY d.dbid, d.classid HAVING pg_catalog.count(*) > 1) THEN
+    v_reason := 'holds privileges, ownership, policies or default privileges beyond the bind lookup and schema usage';
+  ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p, pg_catalog.aclexplode(p.proacl) a
+                 WHERE p.oid = v_bind AND a.grantee = v_role AND (a.privilege_type <> 'EXECUTE' OR a.is_grantable))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+                 WHERE n.oid = v_public AND a.grantee = v_role AND (a.privilege_type <> 'USAGE' OR a.is_grantable)) THEN
+    v_reason := 'holds CREATE on schema public or a grant option';
+  ELSIF v_after AND (
+        NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p, pg_catalog.aclexplode(p.proacl) a
+                     WHERE p.oid = v_bind AND a.grantee = v_role AND a.privilege_type = 'EXECUTE')
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+                     WHERE n.oid = v_public AND a.grantee = v_role AND a.privilege_type = 'USAGE')) THEN
+    v_reason := 'lacks EXECUTE on the bind lookup or USAGE on schema public';
+  END IF;
+  IF v_reason IS NOT NULL THEN
+    RAISE EXCEPTION 'acc_smpp_session % (%); refusing to grant it the bind lookup', v_reason, p_stage
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+END;
+$$;--> statement-breakpoint
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'acc_smpp_session') THEN
@@ -180,36 +264,12 @@ BEGIN
   END IF;
 END
 $$;--> statement-breakpoint
--- N-2: a role that already existed (created out of band, or left by an earlier attempt) must leave
--- this migration with the same posture as a new one. SUPERUSER, REPLICATION and BYPASSRLS cannot be
--- changed by a non-superuser CREATEROLE runner (F-5), so a role holding any of them is refused, not
--- altered; so is one that belongs to another role, or that another role inherits, can SET ROLE to
--- or administers (ADMIN lets a holder grant itself SET). The role running this migration is the one
--- exception: a CREATEROLE runner holds ADMIN on every role it creates (F-5) and cannot drop it.
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles
-              WHERE rolname = 'acc_smpp_session' AND (rolsuper OR rolreplication OR rolbypassrls)) THEN
-    RAISE EXCEPTION 'acc_smpp_session holds SUPERUSER, REPLICATION or BYPASSRLS; refusing to grant it the bind lookup'
-      USING ERRCODE = 'insufficient_privilege';
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles r ON r.oid = am.member
-              WHERE r.rolname = 'acc_smpp_session') THEN
-    RAISE EXCEPTION 'acc_smpp_session is a member of another role; refusing to grant it the bind lookup'
-      USING ERRCODE = 'insufficient_privilege';
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members am
-               JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
-               JOIN pg_catalog.pg_roles m ON m.oid = am.member
-              WHERE r.rolname = 'acc_smpp_session' AND (am.inherit_option OR am.set_option OR am.admin_option)
-                AND m.rolname <> current_user) THEN
-    RAISE EXCEPTION 'another role inherits, can SET ROLE to or administers acc_smpp_session; refusing to grant it the bind lookup'
-      USING ERRCODE = 'insufficient_privilege';
-  END IF;
-END
-$$;--> statement-breakpoint
--- Unconditional: the clauses a non-superuser CREATEROLE runner may set (F-5 probe 2).
-ALTER ROLE acc_smpp_session NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL;--> statement-breakpoint
+SELECT pg_temp.acc_smpp_session_posture('before grants');--> statement-breakpoint
+-- Unconditional: the clauses a non-superuser CREATEROLE runner may set, with or without CREATEDB
+-- (CREATEDB is refused above instead of cleared here).
+ALTER ROLE acc_smpp_session NOLOGIN NOCREATEROLE NOINHERIT PASSWORD NULL;--> statement-breakpoint
 GRANT USAGE ON SCHEMA public TO acc_smpp_session;--> statement-breakpoint
 REVOKE EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) FROM acc_dispatch;--> statement-breakpoint
-GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_smpp_session;
+GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_smpp_session;--> statement-breakpoint
+SELECT pg_temp.acc_smpp_session_posture('after grants');--> statement-breakpoint
+DROP FUNCTION pg_temp.acc_smpp_session_posture(text);

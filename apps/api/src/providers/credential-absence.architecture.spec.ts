@@ -630,22 +630,50 @@ describe('Phase 2 has no provider credential storage or runtime credential imple
       /CREATE ROLE acc_smpp_session NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;/,
     );
     expect(sql).toMatch(/^ALTER ROLE acc_smpp_credential_owner PASSWORD NULL;/m);
-    // N-2: the session principal's attributes are restated outside the IF NOT EXISTS block, after
-    // the refusal of a pre-existing role a non-superuser runner cannot correct, and with no
-    // superuser-only clause (F-5). These are the only two ALTER ROLE statements.
+    // N-2 / N2R-2: the session principal's attributes are restated outside the IF NOT EXISTS block,
+    // with no superuser-only clause (F-5) and no CREATEDB clause (refused instead, so a runner
+    // without CREATEDB can run it). These are the only two ALTER ROLE statements.
     expect([...sql.matchAll(/^ALTER ROLE [^;]*;/gm)].map((m) => m[0])).toEqual([
       'ALTER ROLE acc_smpp_credential_owner PASSWORD NULL;',
-      'ALTER ROLE acc_smpp_session NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD NULL;',
+      'ALTER ROLE acc_smpp_session NOLOGIN NOCREATEROLE NOINHERIT PASSWORD NULL;',
     ]);
-    const refusal = sql.indexOf('acc_smpp_session holds SUPERUSER, REPLICATION or BYPASSRLS');
-    const restate = sql.indexOf('ALTER ROLE acc_smpp_session NOLOGIN');
-    expect(sql.indexOf('CREATE ROLE acc_smpp_session')).toBeLessThan(refusal);
-    expect(refusal).toBeLessThan(restate);
-    expect(restate).toBeLessThan(
-      sql.indexOf('GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential'),
+    // N2R-1/3/7: one posture check (session-temporary, invoker rights) before the grants and
+    // again after them; then it is dropped. It refuses residue; it never revokes or repairs.
+    const at = (needle: string) => sql.indexOf(needle);
+    const order = [
+      at('CREATE FUNCTION pg_temp.acc_smpp_session_posture(p_stage text)'),
+      at('CREATE ROLE acc_smpp_session'),
+      at("SELECT pg_temp.acc_smpp_session_posture('before grants');"),
+      at('ALTER ROLE acc_smpp_session NOLOGIN'),
+      at('GRANT USAGE ON SCHEMA public TO acc_smpp_session;'),
+      at('GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential'),
+      at("SELECT pg_temp.acc_smpp_session_posture('after grants');"),
+      at('DROP FUNCTION pg_temp.acc_smpp_session_posture(text);'),
+    ];
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    const check =
+      /CREATE FUNCTION pg_temp\.acc_smpp_session_posture\(p_stage text\)([\s\S]*?)\$\$;/.exec(
+        sql,
+      )?.[1] ?? '';
+    expect(check).toContain('LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp');
+    expect(check).not.toMatch(/\b(GRANT|REVOKE|ALTER|DROP|UPDATE|INSERT|DELETE)\b/);
+    for (const reason of [
+      'holds SUPERUSER, REPLICATION, BYPASSRLS or CREATEDB',
+      'is not NOLOGIN NOCREATEROLE NOINHERIT',
+      'is a member of another role',
+      "has a member other than the migrating role''s automatic ADMIN-only grant",
+      'has role-level settings',
+      'holds privileges, ownership, policies or default privileges',
+      'holds CREATE on schema public or a grant option',
+      'lacks EXECUTE on the bind lookup or USAGE on schema public',
+    ]) {
+      expect(check).toContain(reason);
+    }
+    // The runner exemption is the automatic ADMIN-only grant, nothing wider.
+    expect(check).toContain(
+      'NOT (member = v_runner AND admin_option AND NOT inherit_option AND NOT set_option)',
     );
-    expect(sql).toContain('is a member of another role');
-    expect(sql).toContain('another role inherits, can SET ROLE to or administers acc_smpp_session');
     expect(sql).not.toMatch(/\bLOGIN\b(?<!NOLOGIN)/);
     expect([...sql.matchAll(/\bGRANT\s+acc_\w+\s+TO\b/gi)]).toEqual([]);
   });
