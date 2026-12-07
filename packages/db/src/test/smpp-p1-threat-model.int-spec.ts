@@ -26,6 +26,7 @@ import { resolve } from 'node:path';
 
 import { Pool as PgPool, type Pool, type PoolClient } from 'pg';
 
+import { DefinerOwnerPostureRefused, reconcileRoleActivation } from '../cli/role-reconcile';
 import { PROVIDER_CHILD_LOCK_CLASS } from '../constants';
 
 import {
@@ -1230,6 +1231,66 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
       ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
     });
 
+    // O-C: grant-option chains and a missing grant list (review of ac1cf97).
+    it('O-C: a grant-option chain (owner → acc_app WITH GRANT OPTION → acc_dispatch) is refused, and left as found', async () => {
+      await expect(
+        applySection(
+          async (c) => {
+            await c.query(
+              `GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_app WITH GRANT OPTION`,
+            );
+            await c.query('SET ROLE acc_app');
+            await c.query(
+              `GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_dispatch`,
+            );
+            await c.query('RESET ROLE');
+          },
+          async () => 'granted',
+        ),
+      ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
+    });
+
+    it('O-C: EXECUTE reaching the session role through a chain (grantor ≠ owner) is refused', async () => {
+      await expect(
+        applySection(
+          async (c, role) => {
+            await c.query(`CREATE ROLE ${role} NOLOGIN`);
+            await c.query(
+              `GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO acc_app WITH GRANT OPTION`,
+            );
+            await c.query('SET ROLE acc_app');
+            await c.query(
+              `GRANT EXECUTE ON FUNCTION public.app_smpp_bind_credential(uuid) TO ${role}`,
+            );
+            await c.query('RESET ROLE');
+          },
+          async () => 'granted',
+        ),
+      ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
+    });
+
+    it('O-C: a missing grant list (NULL proacl, i.e. the PUBLIC default) is refused after the grants', async () => {
+      await expect(
+        applySection(
+          async (c) => {
+            await c.query(
+              `UPDATE pg_catalog.pg_proc SET proacl = NULL
+                WHERE oid = 'public.app_smpp_bind_credential(uuid)'::regprocedure`,
+            );
+            expect(
+              (
+                await c.query(
+                  `SELECT proacl IS NULL AS missing FROM pg_proc
+                    WHERE oid = 'public.app_smpp_bind_credential(uuid)'::regprocedure`,
+                )
+              ).rows,
+            ).toEqual([{ missing: true }]);
+          },
+          async () => 'granted',
+        ),
+      ).rejects.toMatchObject(refused(`${EXACT_ACL}`));
+    });
+
     it('P2-B: on success the EXECUTE grant list is exactly the owner and the session role', async () => {
       expect(
         await applySection(
@@ -1385,6 +1446,233 @@ describe('SMPP P1 threat-model remediation (migration 0072)', () => {
           refused("has a member other than the migrating role's automatic ADMIN-only grant"),
         );
       });
+    });
+  });
+
+  // ===========================================================================
+  // AC1-1..3 (review of ac1cf97): db:roles:reconcile's activation, against the real catalogue.
+  // Each case runs in a transaction that is rolled back; the recorded statements prove no LOGIN
+  // statement is issued when the preflight refuses (ordering, not just rollback).
+  describe('AC1: reconcile preflight before any LOGIN (owner membership, ownership, overloads)', () => {
+    const OWNER = 'acc_smpp_credential_owner';
+    const credentials = () =>
+      ['acc_app', 'acc_auth', 'acc_relay', 'acc_dispatch', 'acc_delivery'].map((role) => ({
+        role,
+        password: randomBytes(16).toString('hex'),
+      }));
+    const isLogin = (sql: string) => / LOGIN PASSWORD /.test(sql);
+
+    /** Plants `plant`, then runs the activation on a recording wrapper; rolled back. */
+    async function activation(plant: (c: PoolClient) => Promise<void>) {
+      const client = await admin.connect();
+      const statements: string[] = [];
+      const recording = {
+        query: (text: string, params?: unknown[]) => {
+          statements.push(text);
+          return client.query(text, params);
+        },
+      } as unknown as PoolClient;
+      try {
+        await client.query('BEGIN');
+        await client.query('ALTER ROLE acc_dispatch NOLOGIN');
+        await plant(client);
+        await client.query('SAVEPOINT activation');
+        let error: unknown;
+        try {
+          await reconcileRoleActivation(recording, credentials());
+        } catch (e) {
+          error = e;
+          await client.query('ROLLBACK TO SAVEPOINT activation');
+        }
+        const dispatchLogin = (
+          await client.query(`SELECT rolcanlogin FROM pg_roles WHERE rolname = 'acc_dispatch'`)
+        ).rows[0].rolcanlogin as boolean;
+        return { error, statements, dispatchLogin };
+      } finally {
+        await client.query('ROLLBACK').catch(() => undefined);
+        client.release();
+      }
+    }
+    const reasonsOf = (error: unknown) =>
+      error instanceof DefinerOwnerPostureRefused ? error.reasons : [String(error)];
+
+    it('the real catalogue passes, and the LOGIN grants come only after every check', async () => {
+      const { error, statements, dispatchLogin } = await activation(async () => undefined);
+      expect(error).toBeUndefined();
+      const firstLogin = statements.findIndex(isLogin);
+      const lastCheck = Math.max(
+        ...statements.map((sql, i) =>
+          /pg_auth_members|pg_shdepend|AS signature/.test(sql) ? i : -1,
+        ),
+      );
+      expect(firstLogin).toBeGreaterThan(lastCheck);
+      expect(dispatchLogin).toBe(true);
+    });
+
+    it.each([
+      'INHERIT TRUE, SET FALSE',
+      'INHERIT FALSE, SET TRUE',
+      'ADMIN TRUE, INHERIT FALSE, SET FALSE',
+      'INHERIT FALSE, SET FALSE',
+    ])(
+      'AC1-1: acc_dispatch holding the owner WITH %s is refused, and acc_dispatch gets no LOGIN',
+      async (options) => {
+        const { error, statements, dispatchLogin } = await activation((c) =>
+          c.query(`GRANT ${OWNER} TO acc_dispatch WITH ${options}`).then(() => undefined),
+        );
+        expect(reasonsOf(error)).toContain(
+          `acc_dispatch is a member of ${OWNER}: a definer owner takes part in no membership`,
+        );
+        expect(statements.filter(isLogin)).toEqual([]);
+        expect(dispatchLogin).toBe(false);
+      },
+    );
+
+    it('AC1-1: a nested path (acc_dispatch → intermediate role → owner) is refused at the owner edge', async () => {
+      const middle = `acc_ac1_mid_${randomBytes(4).toString('hex')}`;
+      const { error, statements, dispatchLogin } = await activation(async (c) => {
+        await c.query(`CREATE ROLE ${middle} NOLOGIN`);
+        await c.query(`GRANT ${OWNER} TO ${middle} WITH INHERIT TRUE`);
+        await c.query(`GRANT ${middle} TO acc_dispatch WITH INHERIT TRUE`);
+      });
+      expect(reasonsOf(error)).toContain(
+        `${middle} is a member of ${OWNER}: a definer owner takes part in no membership`,
+      );
+      expect(statements.filter(isLogin)).toEqual([]);
+      expect(dispatchLogin).toBe(false);
+    });
+
+    it('AC1-1: the owner being a member of another role is refused', async () => {
+      const { error, statements } = await activation((c) =>
+        c.query(`GRANT acc_app TO ${OWNER}`).then(() => undefined),
+      );
+      expect(reasonsOf(error)).toContain(
+        `${OWNER} is a member of acc_app: a definer owner takes part in no membership`,
+      );
+      expect(statements.filter(isLogin)).toEqual([]);
+    });
+
+    const BIND = 'public.app_smpp_bind_credential(pg_catalog.uuid)';
+    it('AC1-3: an overload owned by the owner is refused (ownership and name), and no LOGIN is issued', async () => {
+      const { error, statements, dispatchLogin } = await activation(async (c) => {
+        await c.query(
+          `CREATE FUNCTION public.app_smpp_bind_credential(text) RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
+        );
+        await c.query(`ALTER FUNCTION public.app_smpp_bind_credential(text) OWNER TO ${OWNER}`);
+      });
+      expect(reasonsOf(error)).toEqual(
+        expect.arrayContaining([
+          `${OWNER} owns function public.app_smpp_bind_credential(pg_catalog.text): a definer owner owns exactly function ${BIND}`,
+          expect.stringContaining(
+            `another function shares the name of ${OWNER}'s ${BIND}: app_smpp_bind_credential(text)`,
+          ),
+        ]),
+      );
+      expect(statements.filter(isLogin)).toEqual([]);
+      expect(dispatchLogin).toBe(false);
+    });
+
+    it('AC1-3: an overload owned by someone else is refused too', async () => {
+      const { error } = await activation((c) =>
+        c
+          .query(
+            `CREATE FUNCTION public.app_smpp_bind_credential(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
+          )
+          .then(() => undefined),
+      );
+      expect(reasonsOf(error)).toEqual([
+        `another function shares the name of ${OWNER}'s ${BIND}: app_smpp_bind_credential(integer) (an overload is refused, whoever owns it)`,
+      ]);
+    });
+
+    it.each<[string, (c: PoolClient, name: string) => Promise<void>, string]>([
+      [
+        'a table',
+        async (c, name) => {
+          await c.query(`CREATE TABLE public.${name} (x int)`);
+          await c.query(`ALTER TABLE public.${name} OWNER TO ${OWNER}`);
+        },
+        'table public.',
+      ],
+      [
+        'a sequence',
+        async (c, name) => {
+          await c.query(`CREATE SEQUENCE public.${name}`);
+          await c.query(`ALTER SEQUENCE public.${name} OWNER TO ${OWNER}`);
+        },
+        'sequence public.',
+      ],
+      [
+        'a schema',
+        async (c, name) => {
+          await c.query(`CREATE SCHEMA ${name} AUTHORIZATION ${OWNER}`);
+        },
+        'schema ',
+      ],
+      [
+        'a type',
+        async (c, name) => {
+          await c.query(`CREATE TYPE public.${name} AS (x int)`);
+          await c.query(`ALTER TYPE public.${name} OWNER TO ${OWNER}`);
+        },
+        'type public.',
+      ],
+      [
+        'another function',
+        async (c, name) => {
+          await c.query(
+            `CREATE FUNCTION public.${name}() RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
+          );
+          await c.query(`ALTER FUNCTION public.${name}() OWNER TO ${OWNER}`);
+        },
+        'function public.',
+      ],
+      [
+        'default privileges',
+        async (c) => {
+          await c.query(
+            `ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER} IN SCHEMA public GRANT SELECT ON TABLES TO acc_app`,
+          );
+        },
+        'default acl',
+      ],
+    ])('AC1-3: the owner owning %s is refused, naming it', async (_, plant, fragment) => {
+      const name = `acc_ac1_${randomBytes(4).toString('hex')}`;
+      const { error, statements } = await activation((c) => plant(c, name));
+      const reasons = reasonsOf(error);
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain(`${OWNER} owns ${fragment}`);
+      expect(reasons[0]).toContain(`a definer owner owns exactly function ${BIND}`);
+      expect(statements.filter(isLogin)).toEqual([]);
+    });
+
+    it('AC1-3: the bind lookup owned by another role is refused (no automatic repair)', async () => {
+      const { error } = await activation((c) =>
+        c
+          .query(`ALTER FUNCTION public.app_smpp_bind_credential(uuid) OWNER TO CURRENT_USER`)
+          .then(() => undefined),
+      );
+      expect(reasonsOf(error)).toEqual([`${OWNER} does not own function ${BIND}`]);
+    });
+
+    it('acc_smpp_session cannot be activated by reconcile (P2 pre-LOGIN gate only)', async () => {
+      const client = await admin.connect();
+      try {
+        await client.query('BEGIN');
+        await expect(
+          reconcileRoleActivation(client, [{ role: 'acc_smpp_session', password: 'unused' }]),
+        ).rejects.toThrow('only the P2 pre-LOGIN security gate may');
+        expect(
+          (
+            await client.query(
+              `SELECT rolcanlogin FROM pg_roles WHERE rolname = 'acc_smpp_session'`,
+            )
+          ).rows,
+        ).toEqual([{ rolcanlogin: false }]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
     });
   });
 

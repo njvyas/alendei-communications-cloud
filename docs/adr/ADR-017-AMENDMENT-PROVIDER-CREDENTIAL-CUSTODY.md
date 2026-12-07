@@ -208,13 +208,13 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
       - **(P2-B)** that the `EXECUTE` grant list on `app_smpp_bind_credential(uuid)` contains exactly its designated owner `acc_smpp_credential_owner` and `acc_smpp_session`: no `PUBLIC` entry and no other grantee. A grantee carried over from 0071 or granted out of band is refused, not revoked.
   - **Deployment constraints recorded by this boundary.**
     - **One migration runner per cluster (N2R-4).** A role created by one `CREATEROLE` runner carries that runner's `ADMIN` grant, which another runner sees as a foreign member. Using a second runner is refused.
-    - **PostgreSQL 16 or later (N2R-6, O-2).** The check reads `pg_auth_members.inherit_option` and `set_option`, which PostgreSQL 15 lacks. 0072's first statement is an explicit guard: below `server_version_num` 160000 it fails with `0A000` and "migration 0072 requires PostgreSQL 16 or later", before anything else runs.
+    - **PostgreSQL 16 or later (N2R-6, O-2).** The check reads `pg_auth_members.inherit_option` and `set_option`, which PostgreSQL 15 lacks. 0072's first statement is an explicit guard. Below `server_version_num` 160000 it fails with `0A000` and "migration 0072 requires PostgreSQL 16 or later", before any other statement of 0072 runs. **This is not a guard for the whole history (O-A).** The migrator commits each batch of migrations up to a barrier separately (`schema-migrate.ts`). On a fresh PostgreSQL 15 install, the earlier batches are therefore already committed when 0072's batch fails: the review of `ac1cf97` observed 69 history rows. Only 0072's own batch rolls back.
     - **TEMP on the database (D-2).** The check function lives in `pg_temp`, so the migration runner needs `TEMP`. PostgreSQL grants it to `PUBLIC` by default. Where it has been revoked, 0072 fails with "permission denied to create temporary tables", and nothing is applied.
     - **Default `createrole_self_grant` (D-2).** A runner whose `createrole_self_grant` adds `INHERIT` or `SET` gives itself more than the `ADMIN`-only grant. The check refuses that self-grant as a foreign member, for a newly created role as well as a pre-existing one. The runner's setting must be empty, which is the default.
   - **Residual limits.**
     - **PUBLIC (P2-D).** Privileges granted to `PUBLIC` are not specific to this role, so the role check does not see them. The exception is the bind lookup, whose `PUBLIC` entry is refused (P2-B). The review showed that `GRANT SELECT ON provider_credentials TO PUBLIC` and `PUBLIC` default privileges pass 0072. The tests confirm that, without such grants, the role cannot read `provider_credentials`, `providers`, `messages` or `users`. The pre-LOGIN gate requires these grants to be absent.
     - **Other databases (P2-A).** For other databases, the check can only count function and schema ACL entries; it cannot read or name them (see above).
-    - **Concurrency window (O-1).** The final check runs after the grants, but 0072 commits later: the migrator applies all pending migrations in one transaction. A grant by a concurrent administrator, committed after that final check, is visible to the migration and survives its commit. A concurrent `ALTER ROLE` on the role is serialised and fails. Any change made after the final check is therefore outside this migration, and P2 must re-verify the boundary before it gives the role `LOGIN`.
+    - **Concurrency window (O-1).** The final check runs after the grants, but 0072 commits later. 0072 runs in the migrator's final batch, which is one transaction together with any migrations pending after the last barrier. Earlier batches are committed separately (O-A). A grant by a concurrent administrator, committed after that final check, is visible to the migration and survives its commit. A concurrent `ALTER ROLE` on the role is serialised and fails. Any change made after the final check is therefore outside this migration, and P2 must re-verify the boundary before it gives the role `LOGIN`.
     - **The runner's `ADMIN` grant (P2-C, operational risk).** 0072 accepts the migration runner's automatic `ADMIN`-only membership, because a `CREATEROLE` runner cannot remove it. With it, the runner can at any time:
       - grant itself `SET`, act as `acc_smpp_session` and call the bind lookup;
       - give the role `LOGIN` and a password.
@@ -251,8 +251,32 @@ Remediates findings F-1 to F-6 of the ADR-014 / SMPP P1 threat-model review, fro
 
      No default privilege in schema `public` grants anything to `PUBLIC` or to `acc_smpp_session`.
   6. **Prerequisites.** PostgreSQL 16 or later; one migration runner per cluster.
+  7. **No membership in the definer owner (AC1-1).** `acc_smpp_credential_owner` has zero members and is a member of nothing, by any path:
+     - inherited (`INHERIT`);
+     - `SET`-capable;
+     - `ADMIN`;
+     - a row with no options;
+     - nested through an intermediate role, which is refused at the owner's edge.
 
-  The gate is implemented with P2's `db:roles:reconcile` change. P2's threat-model re-review must accept it.
+     A member reaches the bind lookup through the owner's own `EXECUTE` entry, and `provider_credentials.envelope` through the owner's column grant. The check on the function's grant list (item 3) cannot see this.
+
+     This is a pre-LOGIN condition, deliberately **not** a refusal in migration 0072. On a managed service, the runner's unavoidable `ADMIN` grant on the owner is the F-5 problem, and F-5 option (b) (§2.6.5) must stay open as an owner decision.
+  8. **Exact owner ownership (AC1-3).** `acc_smpp_credential_owner` owns exactly `public.app_smpp_bind_credential(uuid)` in the target database, and no other object of any type (from `pg_shdepend`). That includes:
+     - other functions and overloads;
+     - tables, sequences, schemas and types;
+     - default-privilege entries;
+     - shared objects.
+
+     In addition, no other function anywhere bears the bind lookup's name, whoever owns it. In other databases, ownership can only be counted. Unexpected ownership is refused, never repaired.
+  9. **Order (AC1-2).** Every check above runs first. The `LOGIN` grant is the final activation step, issued only after all checks pass, in the same transaction, so a failed check leaves no role with a new `LOGIN`.
+
+  **Status in P1 (this branch).** `db:roles:reconcile` already enforces items 7–9 for the roles it activates (`acc_app`, `acc_auth`, `acc_relay`, `acc_dispatch`, `acc_delivery`):
+  - It runs on one connection, in one transaction.
+  - `reconcileRoleActivation` runs the definer-owner checks first: attributes, memberships of every kind, exact ownership and overloads.
+  - The `ALTER ROLE … LOGIN PASSWORD` statements come last. A refusal issues none and rolls back everything, so `acc_dispatch` cannot be left with `LOGIN` (the review of `ac1cf97` observed it was).
+  - `reconcileRoles` refuses `acc_smpp_session` outright: it receives `LOGIN` only through this gate.
+
+  Items 1–6, which concern `acc_smpp_session` itself, are not implemented. The gate as a whole is implemented with P2's `db:roles:reconcile` change, and P2's threat-model re-review must accept it.
 
 #### 2.6.4 F-4: creator attribution
 - **Fix.** `fn_provider_credentials_guard` (replaced in 0072, otherwise identical) refuses an `INSERT` whose `created_by_user_id` is NULL or differs from `app_current_user_id()` (`provider_credentials_created_by_self`). This applies to every session for which `app_session_bypasses_rls()` is false.

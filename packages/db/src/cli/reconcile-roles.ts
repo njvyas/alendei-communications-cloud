@@ -8,11 +8,16 @@
  * (`ACC_ROLE_RECONCILE_TARGET` = the database named by `DATABASE_ADMIN_URL`),
  * no clone/throwaway/reference database, no test context except an ephemeral
  * CI container, and every password variable present — there is no fallback.
+ *
+ * Order (AC1-2, review of ac1cf97): one connection, one transaction. Every definer-owner check
+ * (attributes, memberships, ownership) runs first; the LOGIN grants are the final step. A refusal
+ * issues no LOGIN statement and rolls back everything, so no role (acc_dispatch included) is left
+ * with a new LOGIN. acc_smpp_session never receives LOGIN here (P2 pre-LOGIN gate only).
  */
 import { Pool } from 'pg';
 
 import { loadCliEnv } from './_env';
-import { planRoleReconcile, reconcileDefinerOwnerRoles, reconcileRoles } from './role-reconcile';
+import { planRoleReconcile, reconcileRoleActivation } from './role-reconcile';
 
 async function main(): Promise<void> {
   loadCliEnv();
@@ -23,15 +28,24 @@ async function main(): Promise<void> {
     max: 1,
     application_name: 'acc-roles-reconcile',
   });
+  const client = await pool.connect();
   try {
-    await reconcileRoles(pool, plan.credentials);
+    await client.query('BEGIN');
+    try {
+      await reconcileRoleActivation(client, plan.credentials);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+    console.log(
+      'Definer-owner roles verified inert (NOLOGIN, no password, no membership, expected ownership only).',
+    );
     console.log(
       `Roles reconciled (cluster-wide, via ${plan.database}): ${plan.credentials.map((c) => c.role).join(', ')}`,
     );
-    // SMPP P1 (0071): definer-owner roles stay NOLOGIN, passwordless and membership-free.
-    await reconcileDefinerOwnerRoles(pool);
-    console.log('Definer-owner roles verified inert (NOLOGIN, no password, no membership).');
   } finally {
+    client.release();
     await pool.end();
   }
 }

@@ -41,6 +41,19 @@ export const DEFINER_OWNER_ROLES = {
 } as const;
 
 /**
+ * AC1-3 (review of ac1cf97): the exact objects each definer owner may own, as
+ * `pg_identify_object` names them (`<type> <identity>`). `db:roles:reconcile` refuses (never
+ * repairs) an owner that owns anything else in the target database, any shared object, or more
+ * than this many functions in another database of the cluster, and refuses any other function
+ * with the same name (an overload), whoever owns it.
+ */
+export const DEFINER_OWNER_EXPECTED_OBJECTS: Readonly<Record<string, readonly string[]>> = {
+  [DEFINER_OWNER_ROLES.SMPP_BIND_LOOKUP_OWNER]: [
+    'function public.app_smpp_bind_credential(pg_catalog.uuid)',
+  ],
+};
+
+/**
  * Transaction-local session variables carrying tenant context
  * (`TENANCY.md` §§3, 5; `DATABASE.md` §14a).
  *

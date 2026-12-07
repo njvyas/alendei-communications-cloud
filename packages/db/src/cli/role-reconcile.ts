@@ -7,9 +7,12 @@
  * does this (`migrate.ts` is schema-only); it is a separate, deliberate
  * command (`npm run db:roles:reconcile`) guarded by `planRoleReconcile`.
  */
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
-import { DB_ROLES, DEFINER_OWNER_ROLES } from '../constants';
+import { DB_ROLES, DEFINER_OWNER_EXPECTED_OBJECTS, DEFINER_OWNER_ROLES } from '../constants';
+
+/** A pool or a single connection; `reconcileRoleActivation` runs on one connection, in one transaction. */
+export type Queryable = Pool | PoolClient;
 
 /** Reference/template databases that must never be the target. */
 export const REFERENCE_DATABASES: readonly string[] = Object.freeze([
@@ -129,12 +132,21 @@ function assertKnownRole(role: string): void {
 /**
  * Grants LOGIN and sets each password. Every role must already exist (the
  * migrations create them NOLOGIN); a missing role is refused, never created.
+ *
+ * Call it through `reconcileRoleActivation`, which runs every posture check first (AC1-2).
+ * `acc_smpp_session` is refused here outright: it receives LOGIN only through the P2 pre-LOGIN
+ * security gate (ADR-017 amendment §2.6.3), never through this command.
  */
 export async function reconcileRoles(
-  pool: Pool,
+  pool: Queryable,
   credentials: readonly RoleCredential[],
 ): Promise<void> {
   for (const { role } of credentials) assertKnownRole(role);
+  if (credentials.some(({ role }) => role === DB_ROLES.SMPP_SESSION)) {
+    throw new Error(
+      `refusing to give ${DB_ROLES.SMPP_SESSION} LOGIN: only the P2 pre-LOGIN security gate may (ADR-017 amendment §2.6.3)`,
+    );
+  }
   const { rows } = await pool.query<{ rolname: string }>(
     'SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])',
     [credentials.map((c) => c.role)],
@@ -171,11 +183,17 @@ export class DefinerOwnerPostureRefused extends Error {
  * - Enforces the attributes: `NOLOGIN`, no password, no superuser, database, role, replication
  *   or BYPASSRLS attribute, `NOINHERIT`. Idempotent; it never grants anything.
  * - Refuses (throws, after the attribute statement) when any role is a member of a definer owner,
- *   or a definer owner is a member of any role. A member could `SET ROLE` to the owner and read
+ *   or a definer owner is a member of any role, whatever the membership options (INHERIT, SET,
+ *   ADMIN, or none). A member could `SET ROLE` to the owner, or inherit its privileges, and read
  *   what the owner's functions read; a membership is removed by a person, never silently here.
+ * - AC1-3: refuses when a definer owner owns anything but `DEFINER_OWNER_EXPECTED_OBJECTS` in the
+ *   target database (every object type, via `pg_shdepend`), owns a shared object, owns more
+ *   functions than expected (and anything but functions) in another database of the cluster, or
+ *   when another function shares an expected function's name (an overload, whoever owns it).
+ *   Another database's objects cannot be named from here, so there they are only counted.
  * - Refuses when a definer owner does not exist (run `npm run db:migrate` first).
  */
-export async function reconcileDefinerOwnerRoles(pool: Pool): Promise<void> {
+export async function reconcileDefinerOwnerRoles(pool: Queryable): Promise<void> {
   const owners: readonly string[] = Object.values(DEFINER_OWNER_ROLES);
   const { rows } = await pool.query<{ rolname: string }>(
     'SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])',
@@ -203,11 +221,97 @@ export async function reconcileDefinerOwnerRoles(pool: Pool): Promise<void> {
       ORDER BY 1, 2`,
     [owners],
   );
-  if (memberships.rows.length > 0) {
-    throw new DefinerOwnerPostureRefused(
-      memberships.rows.map(
-        (m) => `${m.member} is a member of ${m.role}: a definer owner takes part in no membership`,
-      ),
-    );
+  const reasons = memberships.rows.map(
+    (m) => `${m.member} is a member of ${m.role}: a definer owner takes part in no membership`,
+  );
+  reasons.push(...(await definerOwnerOwnershipReasons(pool, owners)));
+  if (reasons.length > 0) throw new DefinerOwnerPostureRefused(reasons);
+}
+
+/** AC1-3: what each definer owner owns, against `DEFINER_OWNER_EXPECTED_OBJECTS`. */
+async function definerOwnerOwnershipReasons(
+  pool: Queryable,
+  owners: readonly string[],
+): Promise<string[]> {
+  const owned = await pool.query<{
+    owner: string;
+    scope: 'here' | 'shared' | 'other';
+    dbid: string;
+    classid: string;
+    object: string | null;
+  }>(
+    `SELECT r.rolname AS owner,
+            CASE WHEN d.dbid = 0 THEN 'shared'
+                 WHEN d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) THEN 'here'
+                 ELSE 'other' END AS scope,
+            d.dbid::text AS dbid,
+            d.classid::regclass::text AS classid,
+            CASE WHEN d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                 THEN (SELECT o.type || ' ' || o.identity FROM pg_identify_object(d.classid, d.objid, d.objsubid) o)
+            END AS object
+       FROM pg_shdepend d
+       JOIN pg_roles r ON r.oid = d.refobjid
+      WHERE d.refclassid = 'pg_authid'::regclass AND d.deptype = 'o' AND r.rolname = ANY($1::text[])
+      ORDER BY 1, 2, 3, 5`,
+    [owners],
+  );
+  const reasons: string[] = [];
+  for (const owner of owners) {
+    const expected = DEFINER_OWNER_EXPECTED_OBJECTS[owner] ?? [];
+    const rows = owned.rows.filter((row) => row.owner === owner);
+    const here = rows.filter((row) => row.scope === 'here').map((row) => row.object ?? '?');
+    for (const object of here.filter((o) => !expected.includes(o))) {
+      reasons.push(`${owner} owns ${object}: a definer owner owns exactly ${expected.join(', ')}`);
+    }
+    for (const object of expected.filter((o) => !here.includes(o))) {
+      reasons.push(`${owner} does not own ${object}`);
+    }
+    for (const row of rows.filter((r) => r.scope === 'shared')) {
+      reasons.push(`${owner} owns a shared object (${row.classid}): a definer owner owns none`);
+    }
+    const perDatabase = new Map<string, string[]>();
+    for (const row of rows.filter((r) => r.scope === 'other')) {
+      perDatabase.set(row.dbid, [...(perDatabase.get(row.dbid) ?? []), row.classid]);
+    }
+    for (const [dbid, classes] of perDatabase) {
+      if (classes.some((c) => c !== 'pg_proc') || classes.length > expected.length) {
+        reasons.push(
+          `${owner} owns ${classes.length} object(s) (${[...new Set(classes)].join(', ')}) in another database (oid ${dbid}): at most ${expected.length} function(s) expected`,
+        );
+      }
+    }
+    // Overloads: any other function bearing an expected function's name, whoever owns it.
+    for (const object of expected.filter((o) => o.startsWith('function '))) {
+      const signature = object.slice('function '.length);
+      const overloads = await pool.query<{ signature: string }>(
+        `SELECT p.oid::regprocedure::text AS signature
+           FROM pg_proc p
+          WHERE p.proname = split_part(split_part($1::text, '(', 1), '.', 2)
+            AND p.oid IS DISTINCT FROM to_regprocedure($1::text)
+          ORDER BY 1`,
+        [signature],
+      );
+      for (const { signature: other } of overloads.rows) {
+        reasons.push(
+          `another function shares the name of ${owner}'s ${signature}: ${other} (an overload is refused, whoever owns it)`,
+        );
+      }
+    }
   }
+  return reasons;
+}
+
+/**
+ * AC1-2: the complete activation, in order, on ONE connection inside the caller's transaction:
+ * every definer-owner posture check (attributes, memberships, ownership) first, and only then
+ * the LOGIN grants, as the final step. A refusal therefore leaves no role with a new LOGIN —
+ * the LOGIN statements are never issued — and the caller's ROLLBACK undoes the attribute
+ * statement too.
+ */
+export async function reconcileRoleActivation(
+  client: PoolClient,
+  credentials: readonly RoleCredential[],
+): Promise<void> {
+  await reconcileDefinerOwnerRoles(client);
+  await reconcileRoles(client, credentials);
 }

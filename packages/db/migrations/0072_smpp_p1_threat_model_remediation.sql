@@ -204,7 +204,10 @@ REVOKE ALL ON FUNCTION fn_provider_credentials_guard() FROM PUBLIC;--> statement
 --   * has role-level settings (pg_db_role_setting, any database);
 --   * has any shared dependency (pg_shdepend, cluster-wide) other than, in this database, an ACL entry
 --     on the bind lookup and on schema public, and, in each other database of the cluster, at most one
---     function ACL entry and one schema ACL entry (that database's own 0072 grants). This refuses
+--     function ACL entry and one schema ACL entry. Those other-database entries are only COUNTED: their
+--     content cannot be read from here, so they are admitted whatever they grant, even where 0072 never
+--     ran (review P2-A). The P2 pre-LOGIN gate (ADR-017 amendment §2.6.3, items 1-2) must inspect every
+--     database, or refuse entries outside the target database, before the role gets LOGIN. This refuses
 --     table, column, sequence and other function grants, RLS policies naming the role, default
 --     privileges, object ownership, database and tablespace privileges, and grants made by the role;
 --   * holds, on the bind lookup or schema public, anything but EXECUTE / USAGE, or a grant option
