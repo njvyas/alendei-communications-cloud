@@ -59,8 +59,8 @@ describe('seed.ts writes the classification and allowed scopes from packages/con
       env: process.env,
       timeout: 120_000,
     });
-    expect(stdout).toContain('Permissions seeded: 57');
-    expect(stdout).toContain('Platform role seeded: alendei_super_admin (42 permissions)');
+    expect(stdout).toContain('Permissions seeded: 58');
+    expect(stdout).toContain('Platform role seeded: alendei_super_admin (43 permissions)');
 
     expect(await row('providers.read')).toEqual({
       classification: 'platform_catalogue',

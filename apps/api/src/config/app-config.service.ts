@@ -127,6 +127,8 @@ export class AppConfigService {
       adapterEnabled: this.get('SMPP_ADAPTER_ENABLED'),
       profileFile: this.get('SMPP_PROFILE_FILE'),
       credentialKekRef: this.get('PROVIDER_CREDENTIAL_KEK_REF'),
+      previousCredentialKekRef: this.get('PROVIDER_CREDENTIAL_KEK_PREVIOUS_REF'),
+      credentialKekFile: this.get('PROVIDER_CREDENTIAL_KEK_FILE'),
     } as const;
   }
 

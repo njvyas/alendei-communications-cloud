@@ -1018,6 +1018,9 @@ describe('Phase 2.4 hot reload — configuration convergence across instances', 
         'trg_channels_configuration_changed',
         'trg_provider_capabilities_configuration_changed',
         'trg_provider_circuit_policy_configuration_changed',
+        // SMPP P1 (migration 0071): a profile write is a configuration change. A credential write
+        // is too, through the 0072 definer bump (F-1), pinned in smpp-p1-threat-model.int-spec.ts.
+        'trg_provider_smpp_profiles_configuration_changed',
         'trg_providers_configuration_inserted_deleted',
         'trg_providers_configuration_updated',
       ]);
@@ -1030,6 +1033,11 @@ describe('Phase 2.4 hot reload — configuration convergence across instances', 
         // Phase 5.0 (0044): the ingress-key resolver (design spec Rev 2 §C.1(5), §E.2);
         // EXECUTE for acc_delivery only (pinned in phase5_0-delivery-schema).
         'app_webhook_provider_resolve',
+        // SMPP P1 remediation (0072, F-1): trigger-only; bumps and announces the configuration
+        // revision when a credential statement changed a row (custodians lack providers.manage).
+        'fn_provider_credentials_configuration_changed',
+        // SMPP P1 (0071, DBSEC-7): trigger-only; revokes a deleted or non-smpp provider's credential.
+        'fn_providers_revoke_credentials',
       ]);
     });
 

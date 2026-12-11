@@ -15,6 +15,7 @@ import {
 } from 'drizzle-orm/pg-core';
 
 import { bytea, createdAt, primaryId, timestamps, tstz } from './_shared';
+import { users } from './iam';
 
 /**
  * Channel and provider catalogue (Phase 2.1, `DATABASE.md` §3, ADR-013).
@@ -25,7 +26,11 @@ import { bytea, createdAt, primaryId, timestamps, tstz } from './_shared';
  * context; they admit only a transaction carrying a validated platform-scope
  * claim (`app_has_platform_scope()`), and name no role (ADR-013 F-3).
  *
- * `provider_credentials` is deliberately absent (ADR-013 PD-2, F-1).
+ * SMPP P1 (migration `0071`): `providers.deleted_at` (soft deletion) and the non-secret
+ * `provider_smpp_profiles`. The sealed bind-credential table of the same migration is
+ * deliberately NOT modelled here: it is read and written only by the secrets module
+ * (`apps/api/src/secrets/`), with parameterised SQL, so no provider or catalogue code can select
+ * it through this schema (ADR-017 amendment §2.2; credential-absence guard).
  *
  * Phase 2.3 (migration `0022`) adds the health and circuit-breaker state to
  * `providers` and the append-only `provider_health` samples
@@ -117,13 +122,26 @@ export const providers = pgTable(
     webhookIngressKeyRotatedAt: tstz('webhook_ingress_key_rotated_at'),
     /** Per-provider ingress kill switch (OD-12); off by default. */
     webhookIngressEnabled: boolean('webhook_ingress_enabled').notNull().default(false),
+    /**
+     * SMPP P1 (0071): soft deletion. Set once (a trigger refuses any change afterwards) and only
+     * on a disabled provider (`providers_deleted_is_disabled`); a deleted provider keeps its
+     * history and frees its name.
+     */
+    deletedAt: tstz('deleted_at'),
     ...timestamps(),
   },
   (table) => [
-    // One provider of a given name per channel, case-insensitively. This is
+    // One live provider of a given name per channel, case-insensitively. This is
     // what makes `POST /providers` naturally idempotent: a retried create is a
-    // `409`, never a second provider (`API.md` §4a).
-    uniqueIndex('providers_channel_name_key').on(table.channelId, sql`lower(${table.name})`),
+    // `409`, never a second provider (`API.md` §4a). A soft-deleted provider (0071)
+    // no longer holds its name.
+    uniqueIndex('providers_channel_name_key')
+      .on(table.channelId, sql`lower(${table.name})`)
+      .where(sql`${table.deletedAt} IS NULL`),
+    check(
+      'providers_deleted_is_disabled',
+      sql`${table.deletedAt} IS NULL OR ${table.status} = 'disabled'`,
+    ),
     unique('providers_id_channel_id_key').on(table.id, table.channelId),
     index('providers_status_idx').on(table.status),
     check(
@@ -309,5 +327,35 @@ export const providerConfigurationRevision = pgTable(
   (table) => [
     check('provider_configuration_revision_singleton', sql`${table.scope} = 'platform'`),
     check('provider_configuration_revision_positive', sql`${table.revision} >= 1`),
+  ],
+);
+
+/**
+ * SMPP P1 (migration `0071`, ADR-013 amendment §2.1): the non-secret SMPP profile of an `smpp`
+ * provider — transport, bind, timing, addressing and DLT TLV settings, validated in full by
+ * `validateSmppProfile()` before it is written. It names no bind secret and no reference to one:
+ * a CHECK refuses those top-level fields, and the sealed bind credential is a separate table read
+ * only through the secrets module. Platform scope: read with `app_has_platform_scope()`, written
+ * with `providers.manage`; no DELETE (a profile goes with its provider's soft deletion).
+ */
+export const providerSmppProfiles = pgTable(
+  'provider_smpp_profiles',
+  {
+    providerId: uuid('provider_id')
+      .primaryKey()
+      .references(() => providers.id, { onDelete: 'restrict' }),
+    profile: jsonb('profile').$type<Record<string, unknown>>().notNull(),
+    /** +1 on every update (a trigger enforces exactly +1). */
+    revision: integer('revision').notNull().default(1),
+    updatedByUserId: uuid('updated_by_user_id').references(() => users.id, {
+      onDelete: 'restrict',
+    }),
+    ...timestamps(),
+  },
+  (table) => [
+    index('provider_smpp_profiles_updated_by_user_id_idx').on(table.updatedByUserId),
+    check('provider_smpp_profiles_object', sql`jsonb_typeof(${table.profile}) = 'object'`),
+    check('provider_smpp_profiles_bounded', sql`octet_length(${table.profile}::text) <= 16384`),
+    check('provider_smpp_profiles_revision_positive', sql`${table.revision} >= 1`),
   ],
 );

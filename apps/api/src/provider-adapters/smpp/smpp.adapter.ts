@@ -68,6 +68,13 @@ import {
 
 import { type AdapterSubmitOptions, GuardedProviderAdapter } from '../circuit-admission';
 import { parseHttpReceipt, verifyHttpReceipt } from '../http-receipt/http-receipt';
+import { type SmppReceiptDiagnosticStore } from './receipt-diagnostics';
+import {
+  type CompiledSmppRecipientPolicy,
+  type SmppRecipientPolicy,
+  compileSmppRecipientPolicy,
+  evaluateSmppRecipientPolicy,
+} from './recipient-allowlist';
 import type { SmppBindSecretSource, SmppProviderConfig } from './smpp-config';
 import {
   REAL_SMPP_CLOCK,
@@ -124,6 +131,10 @@ export interface SmppAdapterDeps {
   readonly random?: () => number;
   readonly onReceipt?: (record: SmppReceiptRecord) => void;
   readonly log?: (event: SmppSessionEvent) => void;
+  /** R-9: Fail-closed recipient allow-list policy (omitted = refuse all recipients). */
+  readonly recipientPolicy?: SmppRecipientPolicy;
+  /** Redacted informational-only `deliver_sm` diagnostic store (D-6). */
+  readonly receiptDiagnostics?: SmppReceiptDiagnosticStore;
 }
 
 /** The provider has no trusted (signed HTTP) receipt profile: a configuration fault. */
@@ -153,6 +164,7 @@ export class SmppAdapter extends GuardedProviderAdapter {
   readonly #clock: SmppSessionClock;
   /** Set by `closeAll`: no session is started afterwards (R-8 review R8-F3). */
   #closed = false;
+  readonly #recipientPolicy: CompiledSmppRecipientPolicy;
 
   /**
    * Registers every profile's vendor TLV tags in the library's process-wide table at
@@ -163,6 +175,7 @@ export class SmppAdapter extends GuardedProviderAdapter {
     this.#deps = deps;
     this.#providers = new Map(deps.providers);
     this.#clock = deps.clock ?? REAL_SMPP_CLOCK;
+    this.#recipientPolicy = compileSmppRecipientPolicy(deps.recipientPolicy);
     const tags = new Set<number>();
     for (const { smpp } of this.#providers.values()) {
       tags.add(smpp.dlt.entityIdTag);
@@ -223,7 +236,14 @@ export class SmppAdapter extends GuardedProviderAdapter {
       ...(this.#deps.connector ? { connector: this.#deps.connector } : {}),
       clock: this.#clock,
       ...(this.#deps.random ? { random: this.#deps.random } : {}),
-      ...(this.#deps.onReceipt ? { onReceipt: this.#deps.onReceipt } : {}),
+      ...(this.#deps.onReceipt || this.#deps.receiptDiagnostics
+        ? {
+            onReceipt: (record: SmppReceiptRecord) => {
+              this.#deps.receiptDiagnostics?.recordReceipt(record);
+              this.#deps.onReceipt?.(record);
+            },
+          }
+        : {}),
       ...(this.#deps.log ? { log: this.#deps.log } : {}),
     });
     this.#sessions.set(providerId, session);
@@ -271,6 +291,12 @@ export class SmppAdapter extends GuardedProviderAdapter {
     if (!config) {
       return reject(
         local('CONFIGURATION_ERROR', 'No SMPP profile is configured for this provider'),
+      );
+    }
+    const recipientCheck = evaluateSmppRecipientPolicy(this.#recipientPolicy, submission.recipient);
+    if (!recipientCheck.allowed) {
+      return reject(
+        local('INVALID_RECIPIENT', 'Recipient is not permitted by the SMPP recipient policy'),
       );
     }
     // R-8: a submission never opens a connection. Sessions are started by the lifecycle owner
@@ -321,11 +347,17 @@ export class SmppAdapter extends GuardedProviderAdapter {
       }
       messageIds.push(outcome.messageId);
     }
+    const primaryMessageId = messageIds[0]!;
+    this.#deps.receiptDiagnostics?.recordAcceptedSubmission({
+      providerId: context.providerId,
+      submissionId: submission.submissionId,
+      providerMessageId: primaryMessageId,
+    });
     return {
       outcome: 'accepted',
       submissionId: submission.submissionId,
       correlationId: submission.correlationId,
-      providerMessageId: messageIds[0]!,
+      providerMessageId: primaryMessageId,
       latencyMs: elapsed(),
     };
   }

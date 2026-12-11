@@ -11,6 +11,13 @@ export const SECRETS_PORT = Symbol('SECRETS_PORT');
 export interface SecretsPort {
   /** Resolves a `<backend>:<locator>` reference to its secret value. */
   resolve(reference: string): Promise<string>;
+  /**
+   * Evicts a cached reference so a rotation or revocation takes effect on the next
+   * resolution without restarting the process (`CR-6`).
+   */
+  invalidate?(reference: string): void;
+  /** Evicts all cached references (e.g. during KEK rotation). */
+  invalidateAll?(): void;
   /** The backend this instance is backed by, for startup reporting. */
   readonly backend: string;
 }

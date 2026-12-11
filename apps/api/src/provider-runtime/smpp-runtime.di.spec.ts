@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Global, Injectable, Module, type OnModuleDestroy } from '@nestjs/common';
+import { Global, Injectable, Logger, Module, type OnModuleDestroy } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 
 import { AppConfigService } from '../config/app-config.service';
+import { CircuitAdmissions } from '../provider-adapters/circuit-admission';
 import { ProviderAdaptersModule } from '../provider-adapters/provider-adapters.module';
 import { SmppAdapter } from '../provider-adapters/smpp/smpp.adapter';
 import { SmppLifecycle } from '../provider-adapters/smpp/smpp-runtime';
@@ -46,6 +47,9 @@ function boot(options: {
   workerEnabled: boolean;
   profileFile?: string;
   secrets?: Record<string, string>;
+  realProviderPermittedRecipients?: readonly string[];
+  previousCredentialKekRef?: string;
+  credentialKekFile?: string;
   order?: string[];
   unbindsAtDrain?: () => number;
 }) {
@@ -62,9 +66,11 @@ function boot(options: {
       adapterEnabled: options.enabled,
       profileFile: options.profileFile,
       credentialKekRef: options.enabled ? KEK_REF : undefined,
+      previousCredentialKekRef: options.previousCredentialKekRef,
+      credentialKekFile: options.credentialKekFile,
     },
     dispatch: { workerEnabled: options.workerEnabled, pollIntervalMs: 1000, batchSize: 10 },
-    realProviderPermittedRecipients: [],
+    realProviderPermittedRecipients: options.realProviderPermittedRecipients ?? [],
   };
 
   /** Stands in for DispatchWorker's shutdown hook (it drains in onModuleDestroy). */
@@ -187,6 +193,141 @@ describe('SMPP runtime wiring through Nest DI (R-2, R-8; review R2-F2)', () => {
       expect(fake.connections).toBe(0);
       await app.close();
     } finally {
+      await fake.stop();
+    }
+  });
+
+  it('wires recipientPolicy and correlated informational deliver_sm diagnostics through ProviderAdaptersModule', async () => {
+    const bindSecret = randomBytes(4).toString('hex');
+    const kek = { kid: 'k-di-1', key: randomBytes(32) };
+    const prevKek = { kid: 'k-di-0', key: randomBytes(32) };
+    const permitted = '+919000000001';
+    const fake = await FakeSmsc.start({ systemId: 'acctest', bindSecret });
+    const profileFile = join(dir, 'smpp-policy-di.json');
+    const kekFile = join(dir, 'smpp-di-kek.env');
+    writeFileSync(
+      kekFile,
+      `ACC_SMPP_DI_TEST_KEK=${kek.kid}:${kek.key.toString('hex')}\nACC_SMPP_DI_TEST_PREV_KEK=${prevKek.kid}:${prevKek.key.toString('hex')}\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(kekFile, 0o600);
+    writeFileSync(
+      profileFile,
+      JSON.stringify({
+        version: 1,
+        providers: [
+          {
+            providerId: PROVIDER,
+            smpp: {
+              host: '127.0.0.1',
+              port: fake.port,
+              transport: 'tcp',
+              systemId: 'acctest',
+              credentialRef: BIND_REF,
+              dlt: { entityIdTag: 0x1400, templateIdTag: 0x1401, valueFormat: 'octet' },
+            },
+          },
+        ],
+      }),
+    );
+
+    const logSpy = jest.spyOn(Logger.prototype, 'log');
+    try {
+      const moduleRef = await boot({
+        enabled: true,
+        workerEnabled: true,
+        profileFile,
+        secrets: {
+          [BIND_REF]: sealProviderCredential(prevKek, BIND_REF, bindSecret),
+        },
+        realProviderPermittedRecipients: [permitted],
+        previousCredentialKekRef: 'env:ACC_SMPP_DI_TEST_PREV_KEK',
+        credentialKekFile: kekFile,
+      });
+      const app = moduleRef.createNestApplication();
+      await app.init();
+      await until(() => fake.binds.length === 1, 5_000, 'bind with prev KEK from file');
+
+      const executor = app.get(ProviderSubmissionExecutor);
+      const admissions = app.get(CircuitAdmissions);
+      const issuer = admissions.claimIssuer();
+      const admit = () =>
+        issuer.issue({
+          providerId: PROVIDER,
+          adapterKey: 'smpp',
+          channel: 'sms',
+          capabilities: {},
+          ticket: { generation: 1, probeId: null },
+          circuitPolicyVersion: 1,
+        });
+      const baseSubmission = (recipient: string, id: string) => ({
+        submissionId: id,
+        correlationId: `corr-${id}`,
+        channel: 'sms' as const,
+        recipient,
+        content: { text: 'DI test message' },
+        sms: {
+          encoding: 'GSM-7' as const,
+          segments: 1,
+          dlt: { entityId: '100000000001', templateId: '200000000002', headerId: 'ACCMSG' },
+        },
+      });
+
+      // Disallowed and whitespace-padded recipients fail closed locally with 0 PDUs sent.
+      for (const [id, badRecipient] of [
+        ['01900000-0000-7000-8000-000000000101', '+919999999999'],
+        ['01900000-0000-7000-8000-000000000102', ` ${permitted} `],
+      ] as const) {
+        const refused = await executor.execute(admit(), baseSubmission(badRecipient, id));
+        expect(refused.result).toMatchObject({
+          outcome: 'rejected',
+          failure: { category: 'INVALID_RECIPIENT', origin: 'local' },
+        });
+      }
+      expect(fake.submits).toHaveLength(0);
+
+      // Permitted canonical recipient reaches SMSC; deliver_sm emits redacted correlated informational diagnostic.
+      const acceptedId = '01900000-0000-7000-8000-000000000103';
+      const sent = await executor.execute(admit(), baseSubmission(permitted, acceptedId));
+      expect(sent.result).toMatchObject({ outcome: 'accepted' });
+      const pmId = sent.result.outcome === 'accepted' ? sent.result.providerMessageId : '';
+      await fake.deliver({
+        esm_class: 0x04,
+        short_message: `id:${pmId} sub:001 dlvrd:001 submit date:2612031000 done date:2612031001 stat:DELIVRD err:000 text:SecretBody`,
+        receipted_message_id: pmId,
+        message_state: 2,
+      });
+      await until(
+        () =>
+          logSpy.mock.calls.some(
+            ([arg]) =>
+              typeof arg === 'object' &&
+              arg !== null &&
+              (arg as Record<string, unknown>).evidence === 'smpp_receipt_informational',
+          ),
+        2_000,
+        'informational diagnostic logged',
+      );
+      const diagnosticLog = logSpy.mock.calls
+        .map(([arg]) => arg)
+        .find(
+          (arg): arg is Record<string, unknown> =>
+            typeof arg === 'object' &&
+            arg !== null &&
+            (arg as Record<string, unknown>).evidence === 'smpp_receipt_informational',
+        )!;
+      expect(diagnosticLog).toMatchObject({
+        trust: 'informational_only',
+        correlationStatus: 'matched',
+        matchedSubmissionId: acceptedId,
+        providerMessageId: pmId,
+      });
+      expect(JSON.stringify(diagnosticLog)).not.toContain('SecretBody');
+      expect(JSON.stringify(diagnosticLog)).not.toContain('9000000001');
+
+      await app.close();
+    } finally {
+      logSpy.mockRestore();
       await fake.stop();
     }
   });

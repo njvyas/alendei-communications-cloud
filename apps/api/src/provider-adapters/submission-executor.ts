@@ -30,6 +30,10 @@ import {
   type SettledSubmission,
 } from './circuit-admission';
 import { SimulatorAdapter, SimulatorWebhookKeyUnavailable } from './simulator.adapter';
+import {
+  canonicalizeE164Recipient,
+  MAX_PERMITTED_REAL_RECIPIENTS,
+} from './smpp/recipient-allowlist';
 import { WebhookSigningKeyUnavailable } from '../webhooks/simulator-webhook-key';
 import type { SubmissionTimer } from './submission-timer';
 
@@ -95,25 +99,21 @@ export class ProviderSubmissionExecutor {
     this.#redeemer = admissions.claimRedeemer();
     this.#registry = new ProviderAdapterRegistry(adapters);
     this.#metrics = metrics;
-    // Configured entries must be full E.164 with `+` (review R9-F4): a national number
-    // without its country code is never taken as permitted. The configuration schema already
-    // refuses one at start-up; this is the executor's own check.
+    // Configured entries must be strict canonical E.164 with `+` and no whitespace (review R9-F4).
     const permitted = options.permittedRealRecipients ?? [];
+    const canonicalPermitted = permitted.map((entry) =>
+      canonicalizeE164Recipient(entry, { requireLeadingPlus: true }),
+    );
     if (
       permitted.length > MAX_PERMITTED_REAL_RECIPIENTS ||
-      permitted.some(
-        (entry) =>
-          typeof entry !== 'string' ||
-          !entry.trim().startsWith('+') ||
-          recipientDigits(entry) === null,
-      )
+      canonicalPermitted.some((entry) => entry === null)
     ) {
       // Fixed message: never a number (review R9-F4; the schema refuses these at start-up too).
       throw new RangeError(
         `permittedRealRecipients must be at most ${MAX_PERMITTED_REAL_RECIPIENTS} E.164 numbers with +`,
       );
     }
-    this.#permittedRealRecipients = new Set(permitted.map((e) => recipientDigits(e)!));
+    this.#permittedRealRecipients = new Set(canonicalPermitted as string[]);
   }
 
   /** The registered adapter keys (for the `422` an unregistered key is answered with). */
@@ -198,7 +198,7 @@ export class ProviderSubmissionExecutor {
     // Decided before any permit exists, so the adapter is never authorised or called.
     if (
       redemption.adapterKey !== SIMULATOR_ADAPTER_KEY &&
-      !this.#permittedRealRecipients.has(recipientDigits(submission.recipient) ?? '')
+      !this.#permittedRealRecipients.has(canonicalizeE164Recipient(submission.recipient) ?? '')
     ) {
       const refused = rejected(
         submission,
@@ -351,15 +351,7 @@ export class ProviderSubmissionExecutor {
   }
 }
 
-/** The digits of an E.164 number (`+` optional), or null when it is not one. */
-/** The most real-provider recipients one deployment may permit (`REAL_PROVIDER_PERMITTED_RECIPIENTS`). */
-export const MAX_PERMITTED_REAL_RECIPIENTS = 10;
-
-function recipientDigits(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const match = /^\+?([1-9][0-9]{5,14})$/.exec(value.trim());
-  return match ? match[1]! : null;
-}
+export { MAX_PERMITTED_REAL_RECIPIENTS };
 
 /**
  * A failure the executor decides itself — a timeout, an adapter that threw, a

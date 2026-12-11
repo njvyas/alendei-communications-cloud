@@ -9,6 +9,7 @@ export * from './providers';
 export * from './provider-adapter';
 export * from './provider-health';
 export * from './provider-configuration';
+export * from './provider-smpp';
 export * from './contacts';
 export * from './templates';
 export * from './suppressions';

@@ -1,5 +1,10 @@
 import { PROVIDER_CREDENTIAL_REFERENCE } from '../../secrets/provider-credential';
-import { SMPP_CREDENTIAL_REFERENCE, SMPP_PROFILE_DEFAULTS, validateSmppProfile } from './profile';
+import {
+  isPermittedSmppHostSyntax,
+  SMPP_CREDENTIAL_REFERENCE,
+  SMPP_PROFILE_DEFAULTS,
+  validateSmppProfile,
+} from './profile';
 
 /** W1-1: the SMPP profile validator. Synthetic values only; no real host or credential. */
 const VALID_SMPP_PROFILE = {
@@ -222,5 +227,77 @@ describe('validateSmppProfile (W1-1)', () => {
   it('uses exactly the reference grammar the secrets module resolves', () => {
     expect(SMPP_CREDENTIAL_REFERENCE.source).toBe(PROVIDER_CREDENTIAL_REFERENCE.source);
     expect(SMPP_CREDENTIAL_REFERENCE.flags).toBe(PROVIDER_CREDENTIAL_REFERENCE.flags);
+  });
+});
+
+/**
+ * P0-REV-03: non-canonical IPv4 literals, unparseable IPv6 and zone identifiers are refused at
+ * the syntax layer, before any DNS lookup. Each refused value below is one that `getaddrinfo`
+ * would otherwise resolve to an address a reviewer would not recognise from the text.
+ */
+describe('smpp.host syntax hardening (P0-REV-03)', () => {
+  const HOST_ERROR =
+    'smpp.host must be a host name or IP address, without scheme, port or userinfo';
+
+  it.each([
+    'smsc.test.invalid',
+    'smsc-1.carrier.test',
+    '123.carrier.test',
+    '0x1.carrier.test',
+    'localhost',
+    '203.0.113.10',
+    '0.0.0.0',
+    '255.255.255.255',
+    '10.0.0.5',
+    'fd00::5',
+    '2001:db8::1',
+    '::1',
+    '64:ff9b::7f00:1',
+    '::',
+    '1::',
+    '1:2:3:4:5:6:7::',
+    '1:2:3:4:5:6:7:8',
+    'FE80::ABCD',
+  ])(
+    'accepts the syntactically valid host %s (range policy is a resolution-time check)',
+    (host) => {
+      expect(isPermittedSmppHostSyntax(host)).toBe(true);
+      expect(validateSmppProfile({ ...VALID_SMPP_PROFILE, host }).valid).toBe(true);
+    },
+  );
+
+  it.each([
+    ['127.1', 'short form'],
+    ['127.0.1', 'three-part form'],
+    ['1.2.3', 'three-part form'],
+    ['2130706433', 'single 32-bit integer'],
+    ['0x7f000001', 'single hex integer'],
+    ['0x7f.0.0.1', 'hex octet'],
+    ['0X7F.0.0.1', 'upper-case hex octet'],
+    ['0177.0.0.1', 'octal octet'],
+    ['127.000.000.001', 'zero-padded octets'],
+    ['01.2.3.4', 'leading zero'],
+    ['256.0.0.1', 'octet out of range'],
+    ['1.2.3.4.5', 'five parts'],
+    ['carrier.test.0x10', 'numeric last label'],
+    ['carrier.42', 'numeric last label'],
+    ['0x', 'bare hex prefix'],
+    ['fe80::1%eth0', 'zone identifier'],
+    ['fe80::1%25eth0', 'URL-encoded zone identifier'],
+    ['::ffff:127.0.0.1', 'embedded dotted quad'],
+    ['[::1]', 'bracketed literal'],
+    ['1::2::3', 'two compressions'],
+    ['12345::1', 'group too long'],
+    ['1:2:3:4:5:6:7:8:9', 'too many groups'],
+    [':', 'lone colon'],
+    ['smsc.test.invalid.', 'trailing dot'],
+    [':1', 'single leading colon'],
+    ['1:', 'single trailing colon'],
+    ['1:2:3:4:5:6:7', 'seven groups without compression'],
+    ['1:2:3:4:5:6:7:8::', 'compression with eight groups'],
+    [':::', 'triple colon'],
+  ])('refuses %s (%s)', (host) => {
+    expect(isPermittedSmppHostSyntax(host)).toBe(false);
+    expect(validateSmppProfile({ ...VALID_SMPP_PROFILE, host }).errors).toEqual([HOST_ERROR]);
   });
 });

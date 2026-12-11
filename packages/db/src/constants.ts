@@ -15,7 +15,43 @@ export const DB_ROLES = {
    * binds it to one claimed execution with a live lease.
    */
   JOURNEY: 'acc_journey',
+  /**
+   * SMPP session registry principal (migration 0072, threat-model finding F-3; ADR-017 amendment
+   * §2.6.3). Created NOLOGIN with EXECUTE on `app_smpp_bind_credential(uuid)` only: the bind
+   * lookup moved here from `acc_dispatch`, so per-message dispatch can read no envelope. Only the
+   * P2 session registry may log in as it, on a connection and in a process of its own.
+   */
+  SMPP_SESSION: 'acc_smpp_session',
 } as const;
+
+/**
+ * NOLOGIN roles that exist only to OWN security-definer functions, so a function reads with
+ * exactly the privileges its owner holds and nothing more. They are not application principals:
+ * no connection logs in as one, no password is ever set, and no role is a member of one
+ * (`db:roles:reconcile` enforces and verifies this; `reconcileRoles` refuses to give one LOGIN).
+ * They are deliberately not in `DB_ROLES`.
+ */
+export const DEFINER_OWNER_ROLES = {
+  /**
+   * SMPP P1 (migration 0071, ADR-017 amendment §2.2): owns `app_smpp_bind_credential(uuid)`, the
+   * dispatch worker's bind lookup. Column SELECT on the two tables it reads, under policies that
+   * admit only live smpp providers' active rows.
+   */
+  SMPP_BIND_LOOKUP_OWNER: 'acc_smpp_credential_owner',
+} as const;
+
+/**
+ * AC1-3 (review of ac1cf97): the exact objects each definer owner may own, as
+ * `pg_identify_object` names them (`<type> <identity>`). `db:roles:reconcile` refuses (never
+ * repairs) an owner that owns anything else in the target database, any shared object, or more
+ * than this many functions in another database of the cluster, and refuses any other function
+ * with the same name (an overload), whoever owns it.
+ */
+export const DEFINER_OWNER_EXPECTED_OBJECTS: Readonly<Record<string, readonly string[]>> = {
+  [DEFINER_OWNER_ROLES.SMPP_BIND_LOOKUP_OWNER]: [
+    'function public.app_smpp_bind_credential(pg_catalog.uuid)',
+  ],
+};
 
 /**
  * Transaction-local session variables carrying tenant context
@@ -132,6 +168,20 @@ export const ORG_LIFECYCLE_LOCK_CLASS = 482_019_310;
  * create each month exactly once. The migration hard-codes the same value.
  */
 export const LEDGER_PARTITION_LOCK_CLASS = 482_019_311;
+
+/**
+ * The advisory-lock class serialising a provider's soft deletion, or its move off the `smpp`
+ * adapter, against writes of its stored credentials and SMPP profile (migration `0072`,
+ * threat-model finding F-2; the ADR-014 D29 pattern of `ORG_LIFECYCLE_LOCK_CLASS`).
+ *
+ * Two-int4 form, one key per provider: `hashtext(provider_id::text)`.
+ * `pg_advisory_xact_lock(PROVIDER_CHILD_LOCK_CLASS, key)` — exclusive, by the `providers` trigger;
+ * `pg_advisory_xact_lock_shared(PROVIDER_CHILD_LOCK_CLASS, key)` — shared, by the credential-insert
+ * and profile triggers and, before its first write, by `ProviderCredentialStore.rotate`.
+ * Advisory locks need no table privilege, so a credential-only custodian takes part. The
+ * migration hard-codes the same value.
+ */
+export const PROVIDER_CHILD_LOCK_CLASS = 482_019_312;
 
 /**
  * The session-level advisory-lock key serialising every schema migration and
