@@ -753,4 +753,98 @@ describe('validateEnv', () => {
       expect(example).toMatch(/^SMS_MAX_SEGMENTS=1$/m);
     });
   });
+  // R-2 / R-1 / R-9 (CTO authorisation 03-Dec-2026): the generic SMPP adapter.
+  describe('SMPP_ADAPTER_ENABLED and REAL_PROVIDER_PERMITTED_RECIPIENTS (R-2, R-1, R-9)', () => {
+    const STAGING = {
+      ...MINIMAL_ENV,
+      ...RELEASE_POSTURE,
+      APP_ENV: 'staging',
+      DATABASE_DISPATCH_PASSWORD: 'a-staging-dispatch-credential',
+    } as const;
+    const SMPP_ON = {
+      SMPP_ADAPTER_ENABLED: 'true',
+      SMPP_PROFILE_FILE: '/etc/acc/smpp.json',
+      PROVIDER_CREDENTIAL_KEK_REF: 'env:ACC_PROVIDER_CREDENTIAL_KEK',
+      REAL_PROVIDER_PERMITTED_RECIPIENTS: '+919000000001',
+    } as const;
+    const problemsOf = (raw: Record<string, unknown>): string[] => {
+      try {
+        validateEnv(raw);
+        return [];
+      } catch (error) {
+        return [...(error as ConfigurationError).problems];
+      }
+    };
+
+    it('is off by default, with no permitted recipients', () => {
+      const env = validateEnv({ ...MINIMAL_ENV });
+      expect(env.SMPP_ADAPTER_ENABLED).toBe(false);
+      expect(env.REAL_PROVIDER_PERMITTED_RECIPIENTS).toEqual([]);
+    });
+
+    it('enabled on staging with its document, key reference and recipients: accepted', () => {
+      const env = validateEnv({ ...STAGING, ...SMPP_ON });
+      expect(env.SMPP_ADAPTER_ENABLED).toBe(true);
+      expect(env.REAL_PROVIDER_PERMITTED_RECIPIENTS).toEqual(['+919000000001']);
+    });
+
+    it.each([
+      ['SMPP_PROFILE_FILE', 'SMPP_ADAPTER_ENABLED=true requires SMPP_PROFILE_FILE'],
+      [
+        'PROVIDER_CREDENTIAL_KEK_REF',
+        'SMPP_ADAPTER_ENABLED=true requires PROVIDER_CREDENTIAL_KEK_REF',
+      ],
+      [
+        'REAL_PROVIDER_PERMITTED_RECIPIENTS',
+        'SMPP_ADAPTER_ENABLED=true requires REAL_PROVIDER_PERMITTED_RECIPIENTS',
+      ],
+    ])('enabled without %s: refused', (key, problem) => {
+      const { [key as keyof typeof SMPP_ON]: _omit, ...rest } = SMPP_ON;
+      expect(problemsOf({ ...STAGING, ...rest }).join('\n')).toContain(problem);
+    });
+
+    it('a relative document path is refused', () => {
+      expect(
+        problemsOf({ ...STAGING, ...SMPP_ON, SMPP_PROFILE_FILE: 'smpp.json' }).join('\n'),
+      ).toMatch(/SMPP_PROFILE_FILE: must be an absolute path/);
+    });
+
+    it('production refuses the adapter and the QA-only recipient list', () => {
+      const problems = problemsOf({
+        ...MINIMAL_ENV,
+        ...RELEASE_POSTURE,
+        APP_ENV: 'production',
+        SECRETS_BACKEND: 'vault',
+        CORS_ORIGINS: 'https://console.example.com',
+        LOG_PRETTY: 'false',
+        DATABASE_SSL: 'true',
+        TRUSTED_PROXY_HOPS: '1',
+        DATABASE_DISPATCH_PASSWORD: 'a-production-dispatch-credential',
+        ...SMPP_ON,
+      }).join('\n');
+      expect(problems).toMatch(/SMPP_ADAPTER_ENABLED=true is refused when APP_ENV=production/);
+      expect(problems).toMatch(/REAL_PROVIDER_PERMITTED_RECIPIENTS is a QA-only control/);
+    });
+
+    it('recipients must be E.164 with +, at most 10, and an error never quotes a number', () => {
+      const bad = problemsOf({
+        ...STAGING,
+        ...SMPP_ON,
+        REAL_PROVIDER_PERMITTED_RECIPIENTS: '919000000777',
+      });
+      expect(bad.join('\n')).toMatch(/E\.164/);
+      expect(bad.join('\n')).not.toContain('919000000777');
+      const eleven = Array.from(
+        { length: 11 },
+        (_, i) => `+9190000001${String(i).padStart(2, '0')}`,
+      );
+      expect(
+        problemsOf({
+          ...STAGING,
+          ...SMPP_ON,
+          REAL_PROVIDER_PERMITTED_RECIPIENTS: eleven.join(','),
+        }).join('\n'),
+      ).toMatch(/at most 10/);
+    });
+  });
 });

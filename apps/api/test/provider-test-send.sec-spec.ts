@@ -507,7 +507,8 @@ describe('Phase 2.2 provider adapter test-send', () => {
       const res = await testSend(tokens.platform!, id, { behavior: 'SUCCESS' }).expect(422);
       expect(res.body.error).toMatchObject({
         code: ERROR_CODES.PROVIDER_ADAPTER_UNKNOWN,
-        details: { adapterKeys: ['simulator'] },
+        // R-2 (03-Dec-2026): the generic SMPP adapter is registered (disabled by default).
+        details: { adapterKeys: ['simulator', 'smpp'] },
       });
       expect(await allAuditFor(id)).toBe(0);
       expect(await submissions()).toBe(sentBefore);

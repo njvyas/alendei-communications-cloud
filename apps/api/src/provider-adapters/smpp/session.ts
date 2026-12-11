@@ -50,6 +50,14 @@ export const SMPP_STATUS = {
   ESME_RX_P_APPN: 0x65,
 } as const;
 
+/**
+ * R-8 (03-Dec-2026): the least response time a submit_sm must have left when it is written. A
+ * part is never written later than `deadline - SMPP_MIN_SUBMIT_RESPONSE_MS`: a write so late
+ * that its response could not arrive in time would turn a request that need not have been sent
+ * into an unknown outcome. Past that point the part is `not_sent` (nothing reached the SMSC).
+ */
+export const SMPP_MIN_SUBMIT_RESPONSE_MS = 500;
+
 /** SMPP v3.4 §4.1.1: password is a C-Octet String of at most 9 octets including the NUL. */
 const BIND_PASSWORD = /^[\x20-\x7e]{1,8}$/;
 
@@ -193,8 +201,10 @@ export class SmppSession {
   }
 
   /**
-   * Submits one planned part, waiting (until `deadline`, on the session clock) for a bound
-   * connection, a window slot, a rate token and the end of any throttling pause. Never resends.
+   * Submits one planned part, waiting (on the session clock) for a bound connection, a window
+   * slot, a rate token and the end of any throttling pause — but never writing it later than
+   * `deadline - SMPP_MIN_SUBMIT_RESPONSE_MS` (R-8): a part that cannot be written by then is
+   * `not_sent`. Its response is awaited until `deadline` at the latest. Never resends.
    */
   async submit(
     part: SmppSubmitSm,
@@ -206,7 +216,9 @@ export class SmppSession {
       if (this.#state === 'closed') return { kind: 'not_sent', reason: 'closed' };
       if (signal?.aborted) return { kind: 'not_sent', reason: 'aborted' };
       const now = clock.now();
-      if (now >= deadline) {
+      const writeBy = deadline - SMPP_MIN_SUBMIT_RESPONSE_MS;
+      // A non-finite deadline fails closed (R8-F1): NaN would otherwise never compare as late.
+      if (!Number.isFinite(writeBy) || now >= writeBy) {
         return { kind: 'not_sent', reason: this.#state === 'bound' ? 'deadline' : 'not_bound' };
       }
       this.#refill(now);
@@ -232,8 +244,8 @@ export class SmppSession {
         if (outcome.kind === 'response') this.#afterResponse(outcome.commandStatus);
         return outcome;
       }
-      // Wait for a change, a token, the end of a pause, or the deadline.
-      let wait = deadline - now;
+      // Wait for a change, a token, the end of a pause, or the last moment to write.
+      let wait = writeBy - now;
       if (this.#tokens < 1) {
         wait = Math.min(
           wait,

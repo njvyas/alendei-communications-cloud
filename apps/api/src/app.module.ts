@@ -36,6 +36,7 @@ import { JourneysModule } from './journeys/journeys.module';
 import { AutomationModule } from './automation/automation.module';
 import { PlatformSupportModule } from './platform-support/platform-support.module';
 import { WebhookKeyMaterialModule } from './webhooks/webhook-key-material.module';
+import { SmppRuntimeModule } from './provider-runtime/smpp-runtime.module';
 import { WebhooksModule } from './webhooks/webhooks.module';
 import { BillingModule } from './billing/billing.module';
 import { OPENAPI_MODULES } from './openapi/openapi.module';
@@ -81,6 +82,7 @@ import { OPENAPI_MODULES } from './openapi/openapi.module';
     PlatformSupportModule,
     // Phase 5.0 PR-C: provider webhook ingress — disabled unless DELIVERY_WEBHOOKS_ENABLED.
     WebhookKeyMaterialModule,
+    SmppRuntimeModule,
     WebhooksModule,
     // Phase 7 PR 7-1: the ledger partition startup check only (no routes).
     BillingModule,

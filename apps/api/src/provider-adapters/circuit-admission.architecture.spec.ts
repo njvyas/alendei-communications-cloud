@@ -96,8 +96,8 @@ const IMPORT_RULES: Readonly<Record<string, Allowlist>> = {
     [EXECUTOR]: ['*'],
     [SIMULATOR]: ['*'],
     // SMS R1 W1-7 (owner authorisation B-1, 27-Nov-2026): the generic SMPP adapter extends the
-    // guarded base, and nothing else. It is constructed nowhere in the application (Wave 1: not
-    // registered), so the construction rule below is unchanged.
+    // guarded base, and nothing else. R-2 (03-Dec-2026): only the module constructs it, which the
+    // construction rule below already allows ([MODULE, SIMULATOR]); that rule is unchanged.
     [SMPP_ADAPTER]: ['GuardedProviderAdapter', 'AdapterSubmitOptions'],
     [REGISTRY]: ['*'],
     [STORE]: ['*'],
@@ -109,10 +109,11 @@ const IMPORT_RULES: Readonly<Record<string, Allowlist>> = {
     'messages/dispatch/dispatcher.service.ts': ['ProviderSubmissionExecutor'],
     [INGRESS]: ['ProviderSubmissionExecutor', 'WebhookVerificationUnavailable'],
   },
-  // SMS R1 (owner decision 27-Nov-2026): the SMPP adapter is unregistered and inactive. No
-  // application file may import it — so none can construct it; registering it is a reviewed
-  // change to this rule (specs, which construct it for AM-1, are not application code).
-  [SMPP_ADAPTER]: {},
+  // SMS R1 (owner decision 27-Nov-2026): the SMPP adapter was unregistered and inactive, and no
+  // application file could import it. R-2 (CTO authorisation 03-Dec-2026) is the reviewed
+  // change: the module alone imports and constructs it (off by default; profiles from the
+  // deployment plane by token). Its configuration types live apart, in `smpp/smpp-config.ts`.
+  [SMPP_ADAPTER]: { [MODULE]: ['SmppAdapter'] },
   [MODULE]: {
     'providers/providers.module.ts': ['ProviderAdaptersModule'],
     'messages/messages.module.ts': ['ProviderAdaptersModule'],
